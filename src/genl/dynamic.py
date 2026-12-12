@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
+from itertools import product
+import os
 from pathlib import Path
+import threading
 
 import numpy as np
 
@@ -12,12 +14,29 @@ from .kinematic import Control, Instrument, Layer, generate_strain, matlab_round
 from .poscar import PoscarStructure, read_poscar
 
 R0_ANGSTROM = 2.814042735053330e-5
+_MAX_ROUGHNESS_REALIZATIONS = 125
+_NUMBA_LOCK = threading.Lock()
 
 try:
     from numba import njit, prange
 except ImportError:  # pragma: no cover - depends on optional dependency
     njit = None
     prange = range
+
+
+def roughness_distribution(n_planes: float, sigma: float) -> tuple[np.ndarray, np.ndarray]:
+    """Discrete Gaussian thickness distribution centered at rounded ``n_planes``."""
+
+    center = max(1, matlab_round(n_planes))
+    if sigma <= 0:
+        return np.array([center]), np.array([1.0])
+    n_values = np.arange(
+        max(1, matlab_round(center - 3.0 * sigma)),
+        max(1, matlab_round(center + 3.0 * sigma)) + 1,
+    )
+    weights = np.exp(-((n_values - center) ** 2) / (2.0 * sigma**2))
+    weights = weights / np.sum(weights)
+    return n_values, weights
 
 
 @dataclass(frozen=True)
@@ -85,34 +104,23 @@ def validate_density_sampling(period: float, slices: int, max_q0: float) -> floa
     return nyquist
 
 
-def calc_dynamic_density(
-    q: np.ndarray,
+def _build_density_components(
     wavelength: float,
     stack: list[Layer],
-    control: Control | None = None,
-    instrument: Instrument | None = None,
+    *,
     poscar_dir: str | Path | None = None,
     form_factor_dir: str | Path | None = None,
     vacuum_thick: float = 5.0,
     slices: int = 50,
     max_q0: float = 30.0,
-    propagation_backend: str | None = None,
     workspace: DynamicWorkspace | None = None,
     density_tail_tol: float = 1e-10,
     density_internal_dq: float = 0.01,
     density_auto_vacuum: bool = True,
-) -> DynamicResult:
-    """Density-based dynamic scattering calculation ported from GenL MATLAB.
-
-    Supports substrate-only, single-film, and multilayer stacks without direct
-    roughness averaging. Electron density uses the smooth, tail-aware analytic
-    construction from the MATLAB v2 routines.
-    """
-
+    q: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, _SubstrateState, dict[str, float | str | bool]]:
     if len(stack) < 1:
         raise ValueError("dynamic density calculation expects at least one layer")
-    if any(layer.roughness for layer in stack):
-        raise NotImplementedError("dynamic roughness averaging is not ported yet")
     if slices < 2:
         raise ValueError("density slices must be at least 2")
     if max_q0 <= 0:
@@ -122,17 +130,8 @@ def calc_dynamic_density(
     if density_internal_dq <= 0:
         raise ValueError("density_internal_dq must be positive")
 
-    q = np.asarray(q, dtype=float)
-    control = control or Control(pol=2, model="density")
-    instrument = instrument or Instrument(theta_m=2.0)
-    backend = (
-        propagation_backend or os.environ.get("GENL_DYNAMIC_BACKEND", "reflection")
-    ).lower()
-    if backend not in {"auto", "reflection", "fused", "legacy"}:
-        raise ValueError(
-            "propagation_backend must be 'auto', 'reflection', 'fused', or 'legacy'"
-        )
-    q_data_max = float(np.max(np.abs(q))) if q.size else 0.0
+    q_arr = np.empty(0, dtype=np.float64) if q is None else np.ascontiguousarray(q, dtype=np.float64)
+    q_data_max = float(np.max(np.abs(q_arr))) if q_arr.size else 0.0
     q_physical_max = 4.0 * np.pi / wavelength
     density_qpass = max(q_data_max, q_physical_max)
     if density_qpass >= max_q0:
@@ -191,7 +190,7 @@ def calc_dynamic_density(
         else vacuum_thick
     )
     substrate_key = _substrate_cache_key(
-        q,
+        q_arr,
         wavelength,
         stack[0],
         poscar_dir,
@@ -224,7 +223,6 @@ def calc_dynamic_density(
     rho_e = np.zeros_like(z, dtype=complex)
     prefix_length = min(len(rho_e), len(substrate_state.rho_prefix))
     rho_e[:prefix_length] = substrate_state.rho_prefix[:prefix_length]
-    substrate_end = substrate_state.substrate_end
 
     for idx in range(1, len(stack)):
         layer_data = prepared[idx]
@@ -241,10 +239,245 @@ def calc_dynamic_density(
                 dz,
             )
 
+    diagnostics: dict[str, float | str | bool] = {
+        "density_method": "analytic",
+        "density_qpass": density_qpass,
+        "density_qstop": max_q0,
+        "density_tail_tol": density_tail_tol,
+        "density_internal_dq": density_internal_dq,
+        "vacuum_thickness_requested": vacuum_thick,
+        "vacuum_thickness_used": vacuum_thick_exact,
+        "vacuum_was_extended": vacuum_thick_exact > vacuum_thick + dz / 2.0,
+        "max_atom_support": max_support,
+        "nyquist_q": np.pi / dz,
+    }
+    return z, rho_e, substrate_state, diagnostics
+
+
+def _roughness_realizations(
+    stack: list[Layer],
+) -> list[tuple[float, list[Layer]]]:
+    rough_indices = [
+        idx
+        for idx, layer in enumerate(stack)
+        if layer.roughness and layer.sigma > 0.0
+    ]
+    if not rough_indices:
+        return [(1.0, stack)]
+    if 0 in rough_indices and stack[0].n > 1000:
+        raise ValueError(
+            "Thickness roughness on a semi-infinite substrate is not supported; "
+            "apply interfacial roughness instead"
+        )
+    distributions = [
+        roughness_distribution(stack[idx].n, stack[idx].sigma)
+        for idx in rough_indices
+    ]
+    total_realizations = 1
+    for n_values, _weights in distributions:
+        total_realizations *= len(n_values)
+    if total_realizations > _MAX_ROUGHNESS_REALIZATIONS:
+        raise ValueError(
+            f"Too many thickness-roughness realizations ({total_realizations}); "
+            "reduce sigma or the number of simultaneously rough layers"
+        )
+
+    realizations: list[tuple[float, list[Layer]]] = []
+    for combo in product(
+        *(zip(n_values, weights) for n_values, weights in distributions)
+    ):
+        weight = 1.0
+        modified = list(stack)
+        for layer_idx, (n_value, layer_weight) in zip(rough_indices, combo):
+            weight *= float(layer_weight)
+            src = stack[layer_idx]
+            modified[layer_idx] = Layer(
+                direction=src.direction,
+                n=float(n_value),
+                filename=src.filename,
+                dinterface=src.dinterface,
+                scale=src.scale,
+                area_scale=src.area_scale,
+                roughness=False,
+                sigma=0.0,
+                bottom_strain_amplitude=src.bottom_strain_amplitude,
+                bottom_strain_end=src.bottom_strain_end,
+                top_strain_amplitude=src.top_strain_amplitude,
+                top_strain_end=src.top_strain_end,
+                pre_calc_f=src.pre_calc_f,
+            )
+        realizations.append((weight, modified))
+    return realizations
+
+
+def build_dynamic_density_profile(
+    wavelength: float,
+    stack: list[Layer],
+    *,
+    poscar_dir: str | Path | None = None,
+    form_factor_dir: str | Path | None = None,
+    vacuum_thick: float = 5.0,
+    slices: int = 50,
+    max_q0: float = 30.0,
+    workspace: DynamicWorkspace | None = None,
+    density_tail_tol: float = 1e-10,
+    density_internal_dq: float = 0.01,
+    density_auto_vacuum: bool = True,
+    q_data_max: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, dict[str, float | str | bool]]:
+    """Build the smooth analytic electron density profile ``(z, rho_e)`` for a stack."""
+
+    q_ref = np.array([q_data_max], dtype=np.float64) if q_data_max > 0.0 else None
+    realizations = _roughness_realizations(stack)
+    if len(realizations) == 1:
+        _w, single_stack = realizations[0]
+        z, rho_e, _state, diagnostics = _build_density_components(
+            wavelength,
+            single_stack,
+            poscar_dir=poscar_dir,
+            form_factor_dir=form_factor_dir,
+            vacuum_thick=vacuum_thick,
+            slices=slices,
+            max_q0=max_q0,
+            workspace=workspace,
+            density_tail_tol=density_tail_tol,
+            density_internal_dq=density_internal_dq,
+            density_auto_vacuum=density_auto_vacuum,
+            q=q_ref,
+        )
+        return z, rho_e, diagnostics
+
+    profiles: list[tuple[float, np.ndarray, np.ndarray, dict[str, float | str | bool]]] = []
+    for weight, single_stack in realizations:
+        z_i, rho_i, _state, diag_i = _build_density_components(
+            wavelength,
+            single_stack,
+            poscar_dir=poscar_dir,
+            form_factor_dir=form_factor_dir,
+            vacuum_thick=vacuum_thick,
+            slices=slices,
+            max_q0=max_q0,
+            workspace=workspace,
+            density_tail_tol=density_tail_tol,
+            density_internal_dq=density_internal_dq,
+            density_auto_vacuum=density_auto_vacuum,
+            q=q_ref,
+        )
+        profiles.append((weight, z_i, rho_i, diag_i))
+
+    longest = max(profiles, key=lambda item: len(item[1]))
+    z_out = longest[1]
+    rho_out = np.zeros_like(longest[2])
+    for weight, _z_i, rho_i, _diag in profiles:
+        rho_out[: len(rho_i)] += weight * rho_i
+    return z_out, rho_out, longest[3]
+
+
+def build_plane_density_profile(
+    positions: np.ndarray,
+    atomic_number: int,
+    wavelength: float,
+    planar_density: float,
+    debye_waller_coeff: float,
+    *,
+    dz: float = 0.05,
+    vacuum_thick: float = 5.0,
+    max_q0: float = 30.0,
+    form_factor_dir: str | Path | None = None,
+    workspace: DynamicWorkspace | None = None,
+    density_tail_tol: float = 1e-10,
+    density_internal_dq: float = 0.01,
+    q_data_max: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build an analytic 1D electron density profile for discrete atomic planes."""
+
+    positions = np.asarray(positions, dtype=float)
+    if positions.size == 0 or planar_density <= 0.0:
+        return np.array([0.0]), np.array([0.0 + 0.0j])
+    q_physical_max = 4.0 * np.pi / wavelength
+    density_qpass = max(float(q_data_max), q_physical_max)
+    if density_qpass >= max_q0:
+        max_q0 = density_qpass * 1.25
+    form_factor_path = (
+        None if form_factor_dir is None else str(Path(form_factor_dir).resolve())
+    )
+    kernel_key = (
+        int(atomic_number),
+        float(wavelength),
+        float(density_qpass),
+        float(max_q0),
+        float(density_tail_tol),
+        float(density_internal_dq),
+        float(abs(debye_waller_coeff)),
+        form_factor_path,
+    )
+    kernel = None if workspace is None else workspace.atomic_kernels.get(kernel_key)
+    if kernel is None:
+        coefficients = read_form_factor_coefficients(
+            atomic_number, wavelength, form_factor_dir
+        )
+        kernel = _build_atomic_density_kernel(
+            coefficients.a[0],
+            coefficients.b[0],
+            float(coefficients.c[0]),
+            float(coefficients.f_1[0]),
+            float(coefficients.f_2[0]),
+            float(abs(debye_waller_coeff)),
+            density_qpass,
+            max_q0,
+            density_tail_tol,
+            density_internal_dq,
+        )
+        if workspace is not None:
+            workspace.atomic_kernels[kernel_key] = kernel
+
+    pad = max(vacuum_thick, kernel.support + 2.0 * dz)
+    z = np.arange(float(np.min(positions)) - pad, float(np.max(positions)) + pad + dz * 0.5, dz)
+    rho_e = np.zeros_like(z, dtype=complex)
+    area = 1.0 / float(planar_density)
+    for pos_z in positions:
+        _add_atom_density_analytic(rho_e, z, float(pos_z), area, kernel, dz)
+    return z, rho_e
+
+
+def _calc_dynamic_density_single(
+    q: np.ndarray,
+    wavelength: float,
+    stack: list[Layer],
+    control: Control,
+    instrument: Instrument,
+    poscar_dir: str | Path | None,
+    form_factor_dir: str | Path | None,
+    vacuum_thick: float,
+    slices: int,
+    max_q0: float,
+    backend: str,
+    workspace: DynamicWorkspace | None,
+    density_tail_tol: float,
+    density_internal_dq: float,
+    density_auto_vacuum: bool,
+) -> DynamicResult:
+    z, rho_e, substrate_state, diagnostics = _build_density_components(
+        wavelength,
+        stack,
+        poscar_dir=poscar_dir,
+        form_factor_dir=form_factor_dir,
+        vacuum_thick=vacuum_thick,
+        slices=slices,
+        max_q0=max_q0,
+        workspace=workspace,
+        density_tail_tol=density_tail_tol,
+        density_internal_dq=density_internal_dq,
+        density_auto_vacuum=density_auto_vacuum,
+        q=q,
+    )
+
+    dz = substrate_state.dz
+    substrate_end = substrate_state.substrate_end
     rho_rest = rho_e[substrate_end:]
     rho_0r = substrate_state.rho_0r
     rho_1r = substrate_state.rho_1r
-    rho_restr = rho_rest[::-1]
+    rho_restr = np.ascontiguousarray(rho_rest[::-1], dtype=np.complex128)
     substrate_repeats = matlab_round(stack[0].n)
 
     if control.pol in (0, 1):
@@ -275,18 +508,121 @@ def calc_dynamic_density(
         rho_e=rho_e,
         amplitude_s=amplitude_s,
         amplitude_p=amplitude_p,
-        diagnostics={
-            "density_method": "analytic",
-            "density_qpass": density_qpass,
-            "density_qstop": max_q0,
-            "density_tail_tol": density_tail_tol,
-            "density_internal_dq": density_internal_dq,
-            "vacuum_thickness_requested": vacuum_thick,
-            "vacuum_thickness_used": vacuum_thick_exact,
-            "vacuum_was_extended": vacuum_thick_exact > vacuum_thick + dz / 2.0,
-            "max_atom_support": max_support,
-            "nyquist_q": np.pi / dz,
-        },
+        diagnostics=diagnostics,
+    )
+
+
+def calc_dynamic_density(
+    q: np.ndarray,
+    wavelength: float,
+    stack: list[Layer],
+    control: Control | None = None,
+    instrument: Instrument | None = None,
+    poscar_dir: str | Path | None = None,
+    form_factor_dir: str | Path | None = None,
+    vacuum_thick: float = 5.0,
+    slices: int = 50,
+    max_q0: float = 30.0,
+    propagation_backend: str | None = None,
+    workspace: DynamicWorkspace | None = None,
+    density_tail_tol: float = 1e-10,
+    density_internal_dq: float = 0.01,
+    density_auto_vacuum: bool = True,
+) -> DynamicResult:
+    """Density-based dynamic scattering calculation ported from GenL MATLAB.
+
+    Supports substrate-only, single-film, and multilayer stacks, including
+    coherent thickness-roughness averaging for rough layers. Electron density
+    uses the smooth, tail-aware analytic construction from the MATLAB v2
+    routines.
+    """
+
+    if len(stack) < 1:
+        raise ValueError("dynamic density calculation expects at least one layer")
+
+    q = np.ascontiguousarray(q, dtype=np.float64)
+    control = control or Control(pol=2, model="density")
+    instrument = instrument or Instrument(theta_m=2.0)
+    backend = (
+        propagation_backend or os.environ.get("GENL_DYNAMIC_BACKEND", "reflection")
+    ).lower()
+    if backend not in {"auto", "reflection", "fused", "legacy"}:
+        raise ValueError(
+            "propagation_backend must be 'auto', 'reflection', 'fused', or 'legacy'"
+        )
+
+    realizations = _roughness_realizations(stack)
+    if len(realizations) == 1:
+        _w, single_stack = realizations[0]
+        return _calc_dynamic_density_single(
+            q,
+            wavelength,
+            single_stack,
+            control,
+            instrument,
+            poscar_dir,
+            form_factor_dir,
+            vacuum_thick,
+            slices,
+            max_q0,
+            backend,
+            workspace,
+            density_tail_tol,
+            density_internal_dq,
+            density_auto_vacuum,
+        )
+
+    results: list[tuple[float, DynamicResult]] = [
+        (
+            weight,
+            _calc_dynamic_density_single(
+                q,
+                wavelength,
+                single_stack,
+                control,
+                instrument,
+                poscar_dir,
+                form_factor_dir,
+                vacuum_thick,
+                slices,
+                max_q0,
+                backend,
+                workspace,
+                density_tail_tol,
+                density_internal_dq,
+                density_auto_vacuum,
+            ),
+        )
+        for weight, single_stack in realizations
+    ]
+    longest = max(results, key=lambda item: len(item[1].z))[1]
+    rho_e = np.zeros_like(longest.rho_e)
+    for weight, result in results:
+        rho_e[: len(result.rho_e)] += weight * result.rho_e
+
+    amplitude_s: np.ndarray | None = None
+    amplitude_p: np.ndarray | None = None
+    if control.pol == 0:
+        amplitude_s = sum(weight * result.amplitude_s for weight, result in results)  # type: ignore[arg-type]
+        refl = np.abs(amplitude_s) ** 2
+    elif control.pol == 1:
+        amplitude_p = sum(weight * result.amplitude_p for weight, result in results)  # type: ignore[arg-type]
+        refl = np.abs(amplitude_p) ** 2
+    elif control.pol == 2:
+        amplitude_s = sum(weight * result.amplitude_s for weight, result in results)  # type: ignore[arg-type]
+        amplitude_p = sum(weight * result.amplitude_p for weight, result in results)  # type: ignore[arg-type]
+        mono = np.cos(np.deg2rad(instrument.theta_m * 2.0)) ** 2
+        refl = (np.abs(amplitude_s) ** 2 + mono * np.abs(amplitude_p) ** 2) / (1.0 + mono)
+    else:
+        raise ValueError("control.pol must be 0, 1, or 2")
+
+    return DynamicResult(
+        refl=np.real_if_close(refl).real,
+        z=longest.z,
+        rho_e=rho_e,
+        amplitude_s=amplitude_s,
+        amplitude_p=amplitude_p,
+        diagnostics=longest.diagnostics,
     )
 
 
@@ -316,69 +652,75 @@ def propagate_amplitudes_vectorized(
     backend: str = "reflection",
     workspace: DynamicWorkspace | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
+    q_arr = np.ascontiguousarray(q, dtype=np.float64)
+    rho_0r = np.ascontiguousarray(substrate_state.rho_0r, dtype=np.complex128)
+    rho_1r = np.ascontiguousarray(substrate_state.rho_1r, dtype=np.complex128)
+    rho_restr_arr = np.ascontiguousarray(rho_restr, dtype=np.complex128)
     if backend in {"auto", "reflection"} and _prepare_substrate_reflection_pair_numba is not None:
-        if substrate_state.reflection_pair is None:
-            substrate_state.reflection_pair = _prepare_substrate_reflection_pair_numba(
-                q,
+        with _NUMBA_LOCK:
+            if substrate_state.reflection_pair is None:
+                substrate_state.reflection_pair = _prepare_substrate_reflection_pair_numba(
+                    q_arr,
+                    wavelength,
+                    rho_0r,
+                    rho_1r,
+                    max(0, substrate_repeats - 2),
+                    substrate_state.dz,
+                )
+                if workspace is not None:
+                    workspace.substrate_reflection_builds += 1
+            amplitudes = _propagate_film_reflection_pair_numba(
+                q_arr,
                 wavelength,
-                substrate_state.rho_0r,
-                substrate_state.rho_1r,
-                max(0, substrate_repeats - 2),
+                substrate_state.reflection_pair,
+                rho_restr_arr,
                 substrate_state.dz,
             )
-            if workspace is not None:
-                workspace.substrate_reflection_builds += 1
-        amplitudes = _propagate_film_reflection_pair_numba(
-            q,
-            wavelength,
-            substrate_state.reflection_pair,
-            rho_restr,
-            substrate_state.dz,
-        )
         return amplitudes[0], amplitudes[1]
     if backend == "reflection":
         raise RuntimeError("reflection dynamic propagation requires numba")
     if backend in {"auto", "fused"} and _prepare_substrate_transfer_pair_numba is not None:
-        if substrate_state.transfer_pair is None:
-            substrate_state.transfer_pair = _prepare_substrate_transfer_pair_numba(
-                q,
+        with _NUMBA_LOCK:
+            if substrate_state.transfer_pair is None:
+                substrate_state.transfer_pair = _prepare_substrate_transfer_pair_numba(
+                    q_arr,
+                    wavelength,
+                    rho_0r,
+                    rho_1r,
+                    max(0, substrate_repeats - 2),
+                    substrate_state.dz,
+                )
+                if workspace is not None:
+                    workspace.substrate_transfer_builds += 1
+            amplitudes = _propagate_film_pair_numba(
+                q_arr,
                 wavelength,
-                substrate_state.rho_0r,
-                substrate_state.rho_1r,
-                max(0, substrate_repeats - 2),
+                substrate_state.transfer_pair,
+                rho_restr_arr,
                 substrate_state.dz,
             )
-            if workspace is not None:
-                workspace.substrate_transfer_builds += 1
-        amplitudes = _propagate_film_pair_numba(
-            q,
-            wavelength,
-            substrate_state.transfer_pair,
-            rho_restr,
-            substrate_state.dz,
-        )
         return amplitudes[0], amplitudes[1]
     if backend == "fused":
         raise RuntimeError("fused dynamic propagation requires numba")
     return (
         propagate_amplitude_vectorized(
-            q,
+            q_arr,
             wavelength,
-            substrate_state.rho_0r,
-            substrate_state.rho_1r,
+            rho_0r,
+            rho_1r,
             substrate_repeats,
-            rho_restr,
+            rho_restr_arr,
             substrate_state.dz,
             0,
             backend,
         ),
         propagate_amplitude_vectorized(
-            q,
+            q_arr,
             wavelength,
-            substrate_state.rho_0r,
-            substrate_state.rho_1r,
+            rho_0r,
+            rho_1r,
             substrate_repeats,
-            rho_restr,
+            rho_restr_arr,
             substrate_state.dz,
             1,
             backend,
@@ -397,51 +739,59 @@ def propagate_amplitude_vectorized(
     pol: int,
     backend: str = "reflection",
 ) -> np.ndarray:
+    q_arr = np.ascontiguousarray(q, dtype=np.float64)
+    rho_0r_arr = np.ascontiguousarray(rho_0r, dtype=np.complex128)
+    rho_1r_arr = np.ascontiguousarray(rho_1r, dtype=np.complex128)
+    rho_restr_arr = np.ascontiguousarray(rho_restr, dtype=np.complex128)
     if backend in {"auto", "reflection"} and _prepare_substrate_reflection_pair_numba is not None:
-        substrate_reflection = _prepare_substrate_reflection_pair_numba(
-            q,
-            wavelength,
-            rho_0r,
-            rho_1r,
-            max(0, substrate_repeats - 2),
-            dz,
-        )
-        return _propagate_film_reflection_pair_numba(
-            q, wavelength, substrate_reflection, rho_restr, dz
-        )[pol]
+        with _NUMBA_LOCK:
+            substrate_reflection = _prepare_substrate_reflection_pair_numba(
+                q_arr,
+                wavelength,
+                rho_0r_arr,
+                rho_1r_arr,
+                max(0, substrate_repeats - 2),
+                dz,
+            )
+            return _propagate_film_reflection_pair_numba(
+                q_arr, wavelength, substrate_reflection, rho_restr_arr, dz
+            )[pol]
     if backend == "reflection":
         raise RuntimeError("reflection dynamic propagation requires numba")
     if backend in {"auto", "fused"} and _propagate_vectorized_fused_numba is not None:
-        return _propagate_vectorized_fused_numba(
-            q, wavelength, rho_0r, rho_1r, max(0, substrate_repeats - 2), rho_restr, dz, pol
-        )
+        with _NUMBA_LOCK:
+            return _propagate_vectorized_fused_numba(
+                q_arr, wavelength, rho_0r_arr, rho_1r_arr, max(0, substrate_repeats - 2), rho_restr_arr, dz, pol
+            )
     if backend == "fused":
         raise RuntimeError("fused dynamic propagation requires numba")
 
-    a1, a2, a3, a4 = make_a_matrix(q, wavelength, rho_1r, dz, pol)
+    a1, a2, a3, a4 = make_a_matrix(q_arr, wavelength, rho_1r_arr, dz, pol)
     unit_cell_matrix = do_matrix_propagation(a1, a2, a3, a4)
     exponent = max(0, substrate_repeats - 2)
 
-    a1, a2, a3, a4 = make_a_matrix(q, wavelength, rho_0r, dz, pol)
+    a1, a2, a3, a4 = make_a_matrix(q_arr, wavelength, rho_0r_arr, dz, pol)
     cap_matrix = do_matrix_propagation(a1, a2, a3, a4)
 
-    a1, a2, a3, a4 = make_a_matrix(q, wavelength, rho_restr, dz, pol)
+    a1, a2, a3, a4 = make_a_matrix(q_arr, wavelength, rho_restr_arr, dz, pol)
     film_matrix = do_matrix_propagation(a1, a2, a3, a4)
 
     if _combine_transfer_matrices_numba is not None:
-        return _combine_transfer_matrices_numba(unit_cell_matrix, cap_matrix, film_matrix, exponent)
+        with _NUMBA_LOCK:
+            return _combine_transfer_matrices_numba(unit_cell_matrix, cap_matrix, film_matrix, exponent)
 
     substrate_matrix = np.empty_like(unit_cell_matrix)
-    for idx in range(len(q)):
+    for idx in range(len(q_arr)):
         substrate_matrix[:, :, idx] = fast_matrix_power(unit_cell_matrix[:, :, idx], exponent)
         substrate_matrix[:, :, idx] = substrate_matrix[:, :, idx] @ cap_matrix[:, :, idx]
         substrate_matrix[:, :, idx] = film_matrix[:, :, idx] @ substrate_matrix[:, :, idx]
 
-    return substrate_matrix[1, 0, :] / substrate_matrix[0, 0, :]
+    denom = substrate_matrix[0, 0, :]
+    return np.where(denom != 0.0, substrate_matrix[1, 0, :] / np.where(denom != 0.0, denom, 1.0), 0.0 + 0.0j)
 
 
 if njit is not None:
-    @njit(parallel=True, cache=True)
+    @njit(parallel=True)
     def _combine_transfer_matrices_numba(
         unit_cell_matrix: np.ndarray,
         cap_matrix: np.ndarray,
@@ -508,10 +858,10 @@ if njit is not None:
             f11 = film_matrix[1, 1, idx]
             n00 = f00 * r00 + f01 * r10
             n10 = f10 * r00 + f11 * r10
-            amplitude[idx] = n10 / n00
+            amplitude[idx] = n10 / n00 if n00 != 0.0 else 0.0 + 0.0j
         return amplitude
 
-    @njit(cache=True)
+    @njit
     def _a_values_at_layer(
         q_value: float,
         wavelength: float,
@@ -538,7 +888,10 @@ if njit is not None:
         exp_pos = np.exp(kz_current * (1j * dz / 2.0))
 
         if pol == 0:
-            denom = 1.0 / (kz_previous + kz_current)
+            sum_kz = kz_previous + kz_current
+            if sum_kz == 0.0 or kz_previous == 0.0:
+                return 1.0 + 0.0j, 0.0 + 0.0j, 0.0 + 0.0j, 1.0 + 0.0j
+            denom = 1.0 / sum_kz
             r = (kz_previous - kz_current) * denom
             t = 2.0 * kz_previous * denom
             invtp = exp_pos / t
@@ -554,13 +907,15 @@ if njit is not None:
         fact1 = n_previous**2 * kz_current
         fact2 = n_current**2 * kz_previous
         denom = fact1 + fact2
+        if denom == 0.0 or fact1 == 0.0:
+            return 1.0 + 0.0j, 0.0 + 0.0j, 0.0 + 0.0j, 1.0 + 0.0j
         r_pi = (fact1 - fact2) / denom
         t_pi = 2.0 * fact1 / denom
         invtp_pi = exp_pos / t_pi
         invtm_pi = 1.0 / (t_pi * exp_pos)
         return invtp_pi, r_pi * invtm_pi, r_pi * invtp_pi, invtm_pi
 
-    @njit(cache=True)
+    @njit
     def _profile_matrix_at_q(
         q_value: float,
         wavelength: float,
@@ -596,7 +951,7 @@ if njit is not None:
 
         return b1, b2, b3, b4
 
-    @njit(cache=True, inline="always")
+    @njit(inline="always")
     def _winograd_step(
         a1: complex,
         a2: complex,
@@ -624,7 +979,7 @@ if njit is not None:
             w1 + v,
         )
 
-    @njit(cache=True)
+    @njit
     def _profile_matrix_pair_at_q(
         q_value: float,
         wavelength: float,
@@ -649,21 +1004,23 @@ if njit is not None:
             )
             exp_pos = np.exp(kz_current * (1j * dz / 2.0))
 
-            denom = 1.0 / (kz_previous + kz_current)
-            reflection = (kz_previous - kz_current) * denom
-            transmission = 2.0 * kz_previous * denom
-            invtp = exp_pos / transmission
-            invtm = 1.0 / (transmission * exp_pos)
-            sb1, sb2, sb3, sb4 = _winograd_step(
-                invtp,
-                invtm * reflection,
-                invtp * reflection,
-                invtm,
-                sb1,
-                sb2,
-                sb3,
-                sb4,
-            )
+            sum_kz = kz_previous + kz_current
+            if sum_kz != 0.0 and kz_previous != 0.0:
+                denom = 1.0 / sum_kz
+                reflection = (kz_previous - kz_current) * denom
+                transmission = 2.0 * kz_previous * denom
+                invtp = exp_pos / transmission
+                invtm = 1.0 / (transmission * exp_pos)
+                sb1, sb2, sb3, sb4 = _winograd_step(
+                    invtp,
+                    invtm * reflection,
+                    invtp * reflection,
+                    invtm,
+                    sb1,
+                    sb2,
+                    sb3,
+                    sb4,
+                )
 
             deltan_current = wavelength**2 * sld_current.real / (2.0 * np.pi)
             betan_current = -1j * wavelength**2 * sld_current.imag / (2.0 * np.pi)
@@ -674,24 +1031,25 @@ if njit is not None:
             fact1 = n_previous**2 * kz_current
             fact2 = n_current**2 * kz_previous
             denom_pi = fact1 + fact2
-            reflection_pi = (fact1 - fact2) / denom_pi
-            transmission_pi = 2.0 * fact1 / denom_pi
-            invtp_pi = exp_pos / transmission_pi
-            invtm_pi = 1.0 / (transmission_pi * exp_pos)
-            pb1, pb2, pb3, pb4 = _winograd_step(
-                invtp_pi,
-                reflection_pi * invtm_pi,
-                reflection_pi * invtp_pi,
-                invtm_pi,
-                pb1,
-                pb2,
-                pb3,
-                pb4,
-            )
+            if denom_pi != 0.0 and fact1 != 0.0:
+                reflection_pi = (fact1 - fact2) / denom_pi
+                transmission_pi = 2.0 * fact1 / denom_pi
+                invtp_pi = exp_pos / transmission_pi
+                invtm_pi = 1.0 / (transmission_pi * exp_pos)
+                pb1, pb2, pb3, pb4 = _winograd_step(
+                    invtp_pi,
+                    reflection_pi * invtm_pi,
+                    reflection_pi * invtp_pi,
+                    invtm_pi,
+                    pb1,
+                    pb2,
+                    pb3,
+                    pb4,
+                )
 
         return sb1, sb2, sb3, sb4, pb1, pb2, pb3, pb4
 
-    @njit(cache=True, inline="always")
+    @njit(inline="always")
     def _matrix_power_scaled(
         b00: complex,
         b01: complex,
@@ -727,7 +1085,7 @@ if njit is not None:
             k //= 2
         return r00, r01, r10, r11
 
-    @njit(cache=True, inline="always")
+    @njit(inline="always")
     def _apply_profile_reflection_pair_at_q(
         q_value: float,
         wavelength: float,
@@ -764,15 +1122,19 @@ if njit is not None:
             )
             phase = np.exp(-1j * kz_current * dz)
 
-            interface_s = (kz_previous - kz_current) / (kz_previous + kz_current)
+            sum_kz = kz_previous + kz_current
+            interface_s = (kz_previous - kz_current) / sum_kz if sum_kz != 0.0 else 0.0 + 0.0j
             x = phase * reflection_s
-            reflection_s = (interface_s + x) / (1.0 + interface_s * x)
+            denom_s = 1.0 + interface_s * x
+            reflection_s = (interface_s + x) / denom_s if denom_s != 0.0 else 0.0 + 0.0j
 
             fact1 = n_previous**2 * kz_current
             fact2 = n_current**2 * kz_previous
-            interface_p = (fact1 - fact2) / (fact1 + fact2)
+            denom_p = fact1 + fact2
+            interface_p = (fact1 - fact2) / denom_p if denom_p != 0.0 else 0.0 + 0.0j
             x = phase * reflection_p
-            reflection_p = (interface_p + x) / (1.0 + interface_p * x)
+            denom_rp = 1.0 + interface_p * x
+            reflection_p = (interface_p + x) / denom_rp if denom_rp != 0.0 else 0.0 + 0.0j
 
             sld_current = sld_previous
             kz_current = kz_previous
@@ -780,7 +1142,7 @@ if njit is not None:
 
         return reflection_s, reflection_p
 
-    @njit(cache=True)
+    @njit
     def _profile_mobius_at_q(
         q_value: float,
         wavelength: float,
@@ -819,11 +1181,13 @@ if njit is not None:
                 + 1j * wavelength**2 * sld_previous.imag / (2.0 * np.pi)
             )
             if pol == 0:
-                interface = (kz_previous - kz_current) / (kz_previous + kz_current)
+                sum_kz = kz_previous + kz_current
+                interface = (kz_previous - kz_current) / sum_kz if sum_kz != 0.0 else 0.0 + 0.0j
             else:
                 fact1 = n_previous**2 * kz_current
                 fact2 = n_current**2 * kz_previous
-                interface = (fact1 - fact2) / (fact1 + fact2)
+                denom_p = fact1 + fact2
+                interface = (fact1 - fact2) / denom_p if denom_p != 0.0 else 0.0 + 0.0j
             phase = np.exp(-1j * kz_current * dz)
             interface_phase = interface * phase
             h11, h12, h21, h22 = (
@@ -844,7 +1208,7 @@ if njit is not None:
 
         return h11, h12, h21, h22
 
-    @njit(cache=True)
+    @njit
     def _profile_mobius_pair_at_q(
         q_value: float,
         wavelength: float,
@@ -880,10 +1244,12 @@ if njit is not None:
                 + 1j * wavelength**2 * sld_previous.imag / (2.0 * np.pi)
             )
             phase = np.exp(-1j * kz_current * dz)
-            interface_s = (kz_previous - kz_current) / (kz_previous + kz_current)
+            sum_kz = kz_previous + kz_current
+            interface_s = (kz_previous - kz_current) / sum_kz if sum_kz != 0.0 else 0.0 + 0.0j
             fact1 = n_previous**2 * kz_current
             fact2 = n_current**2 * kz_previous
-            interface_p = (fact1 - fact2) / (fact1 + fact2)
+            denom_p = fact1 + fact2
+            interface_p = (fact1 - fact2) / denom_p if denom_p != 0.0 else 0.0 + 0.0j
 
             interface_phase = interface_s * phase
             sh11, sh12, sh21, sh22 = (
@@ -919,7 +1285,7 @@ if njit is not None:
 
         return sh11, sh12, sh21, sh22, ph11, ph12, ph21, ph22
 
-    @njit(cache=True, inline="always")
+    @njit(inline="always")
     def _mobius_power_abs_scaled(
         b00: complex,
         b01: complex,
@@ -962,7 +1328,7 @@ if njit is not None:
                     b11 /= scale
         return r00, r01, r10, r11
 
-    @njit(parallel=True, cache=True)
+    @njit(parallel=True)
     def _prepare_substrate_reflection_pair_numba(
         q: np.ndarray,
         wavelength: float,
@@ -987,10 +1353,11 @@ if njit is not None:
                     h00, h01, h10, h11, exponent
                 )
                 cap = cap_s if pol == 0 else cap_p
-                reflection[pol, idx] = (p00 * cap + p01) / (p10 * cap + p11)
+                denom = p10 * cap + p11
+                reflection[pol, idx] = (p00 * cap + p01) / denom if denom != 0.0 else 0.0 + 0.0j
         return reflection
 
-    @njit(parallel=True, cache=True)
+    @njit(parallel=True)
     def _propagate_film_reflection_pair_numba(
         q: np.ndarray,
         wavelength: float,
@@ -1010,7 +1377,7 @@ if njit is not None:
             )
         return amplitudes
 
-    @njit(parallel=True, cache=True)
+    @njit(parallel=True)
     def _prepare_substrate_transfer_pair_numba(
         q: np.ndarray,
         wavelength: float,
@@ -1042,7 +1409,7 @@ if njit is not None:
                 transfer[pol, 3, idx] = r10 * c01 + r11 * c11
         return transfer
 
-    @njit(parallel=True, cache=True)
+    @njit(parallel=True)
     def _propagate_film_pair_numba(
         q: np.ndarray,
         wavelength: float,
@@ -1063,10 +1430,10 @@ if njit is not None:
                 s10 = substrate_transfer[pol, 2, idx]
                 n00 = f00 * s00 + f01 * s10
                 n10 = f10 * s00 + f11 * s10
-                amplitudes[pol, idx] = n10 / n00
+                amplitudes[pol, idx] = n10 / n00 if n00 != 0.0 else 0.0 + 0.0j
         return amplitudes
 
-    @njit(parallel=True, cache=True)
+    @njit(parallel=True)
     def _propagate_vectorized_fused_numba(
         q: np.ndarray,
         wavelength: float,
@@ -1128,7 +1495,7 @@ if njit is not None:
             f00, f01, f10, f11 = _profile_matrix_at_q(q_value, wavelength, rho_restr, dz, pol)
             n00 = f00 * r00 + f01 * r10
             n10 = f10 * r00 + f11 * r10
-            amplitude[idx] = n10 / n00
+            amplitude[idx] = n10 / n00 if n00 != 0.0 else 0.0 + 0.0j
         return amplitude
 
 else:
@@ -1158,11 +1525,14 @@ def make_a_matrix(
     exp_pos = np.exp(kz_all * (1j * dz / 2.0))
 
     if pol == 0:
-        denom = 1.0 / (kz_shifted + kz_all)
-        r = (kz_shifted - kz_all) * denom
-        t = 2.0 * kz_shifted * denom
-        invtp = exp_pos / t
-        invtm = 1.0 / (t * exp_pos)
+        sum_kz = kz_shifted + kz_all
+        valid = (sum_kz != 0.0) & (kz_shifted != 0.0)
+        safe_sum = np.where(valid, sum_kz, 1.0)
+        denom = 1.0 / safe_sum
+        r = np.where(valid, (kz_shifted - kz_all) * denom, 0.0 + 0.0j)
+        t = np.where(valid, 2.0 * kz_shifted * denom, 1.0 + 0.0j)
+        invtp = np.where(valid, exp_pos / t, 1.0 + 0.0j)
+        invtm = np.where(valid, 1.0 / (t * exp_pos), 1.0 + 0.0j)
         return invtp, invtm * r, invtp * r, invtm
 
     if pol == 1:
@@ -1173,10 +1543,12 @@ def make_a_matrix(
         fact1 = n_shifted**2 * kz_all
         fact2 = n**2 * kz_shifted
         denom = fact1 + fact2
-        r_pi = (fact1 - fact2) / denom
-        t_pi = 2.0 * fact1 / denom
-        invtp_pi = exp_pos / t_pi
-        invtm_pi = 1.0 / (t_pi * exp_pos)
+        valid = (denom != 0.0) & (fact1 != 0.0)
+        safe_denom = np.where(valid, denom, 1.0)
+        r_pi = np.where(valid, (fact1 - fact2) / safe_denom, 0.0 + 0.0j)
+        t_pi = np.where(valid, 2.0 * fact1 / safe_denom, 1.0 + 0.0j)
+        invtp_pi = np.where(valid, exp_pos / t_pi, 1.0 + 0.0j)
+        invtm_pi = np.where(valid, 1.0 / (t_pi * exp_pos), 1.0 + 0.0j)
         return invtp_pi, r_pi * invtm_pi, r_pi * invtp_pi, invtm_pi
 
     raise ValueError("pol must be 0 or 1")

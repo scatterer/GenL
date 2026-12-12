@@ -148,6 +148,12 @@ TOOLTIPS = {
     "points_per_unit": (
         "Number of calculated sampling points per selected horizontal-axis unit."
     ),
+    "stack_thickness_roughness": (
+        "Gaussian thickness fluctuation standard deviation in unit cells for this layer."
+    ),
+    "stack_substrate_roughness": (
+        "Gaussian interfacial/substrate roughness width in angstroms applied to the superlattice."
+    ),
 }
 
 cache_dir = ROOT / ".matplotlib-cache"
@@ -160,10 +166,22 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 from matplotlib.figure import Figure
 from scipy.optimize import differential_evolution, least_squares, minimize
 
+from . import __version__  # noqa: E402
 from .background import centered_polynomial_background  # noqa: E402
 from .convolution import gauss_conv  # noqa: E402
-from .dynamic import validate_density_sampling  # noqa: E402
-from .fit_models import DynamicModel, roughness_distribution  # noqa: E402
+from .crystal_viewer import (  # noqa: E402
+    VaspCrystalDialog,
+    available_poscar_files,
+    resolve_poscar_path,
+)
+from .dynamic import (  # noqa: E402
+    R0_ANGSTROM,
+    DynamicWorkspace,
+    build_plane_density_profile,
+    roughness_distribution,
+    validate_density_sampling,
+)
+from .fit_models import DynamicModel  # noqa: E402
 from .form_factors import form_factors, read_form_factor_coefficients  # noqa: E402
 from .kinematic import matlab_round  # noqa: E402
 from .poscar import read_poscar  # noqa: E402
@@ -297,9 +315,7 @@ SAMPLES: dict[str, SampleConfig] = {
 }
 
 
-POSCAR_FILES = tuple(
-    sorted(path.name for path in STRUCTURE_DIR.glob("*.vasp"))
-)
+POSCAR_FILES = available_poscar_files()
 
 
 def default_data_path(sample: SampleConfig) -> Path:
@@ -780,15 +796,88 @@ class KinematicModel:
             FORM_FACTOR_DIR,
         )
         self.f, _, _ = form_factors(self.q, coefficients, 1.0)
-        classical_electron_radius = 2.81794e-15 * 1e10
+        f0, _, _ = form_factors(0.0, coefficients, 1.0)
+        self.f0 = f0[0]
         self.mu = (
             2.0
-            * classical_electron_radius
-            * self.density
+            * R0_ANGSTROM
             * self.wavelength
-            * np.imag(self.f)
-            * 1e10
+            * abs(float(np.imag(self.f0)))
+            * self.density
         )
+        self.workspace = DynamicWorkspace()
+        self._last_params: np.ndarray | None = None
+        self._cached_density: tuple[np.ndarray, np.ndarray] | None = None
+
+    def _ensure_density(self) -> tuple[np.ndarray, np.ndarray] | None:
+        if self._cached_density is not None:
+            return self._cached_density
+        if self._last_params is None:
+            return None
+        params = self._last_params
+        d_spacing, n_planes = float(params[0]), float(params[1])
+        (
+            _sub_i,
+            _sub_w,
+            _sub_d,
+            bottom_amp,
+            bottom_end,
+            top_amp,
+            top_end,
+            film_sigma,
+            _sub_sigma,
+        ) = self._parse_optional_params(params)
+        planar_density = self.density * d_spacing
+        q_max = float(np.max(np.abs(self.q))) if np.size(self.q) else 0.0
+        if self.include_roughness and film_sigma > 0.0:
+            n_values, weights = roughness_distribution(n_planes, film_sigma)
+            profiles = []
+            for n_val, weight in zip(n_values, weights):
+                pos = strained_plane_positions(
+                    d_spacing, float(n_val), bottom_amp, bottom_end, top_amp, top_end
+                )
+                z_i, rho_i = build_plane_density_profile(
+                    pos,
+                    self.sample.atomic_number,
+                    self.wavelength,
+                    planar_density,
+                    self.debye_waller_coeff,
+                    form_factor_dir=FORM_FACTOR_DIR,
+                    workspace=self.workspace,
+                    q_data_max=q_max,
+                )
+                profiles.append((float(weight), z_i, rho_i))
+            longest = max(profiles, key=lambda item: len(item[1]))
+            z_out = longest[1]
+            rho_out = np.zeros_like(longest[2])
+            for weight, _z_i, rho_i in profiles:
+                rho_out[: len(rho_i)] += weight * rho_i
+            self._cached_density = (z_out, rho_out)
+        else:
+            pos = strained_plane_positions(
+                d_spacing, n_planes, bottom_amp, bottom_end, top_amp, top_end
+            )
+            self._cached_density = build_plane_density_profile(
+                pos,
+                self.sample.atomic_number,
+                self.wavelength,
+                planar_density,
+                self.debye_waller_coeff,
+                form_factor_dir=FORM_FACTOR_DIR,
+                workspace=self.workspace,
+                q_data_max=q_max,
+            )
+        return self._cached_density
+
+    @property
+    def last_z(self) -> np.ndarray | None:
+        density = self._ensure_density()
+        return None if density is None else density[0]
+
+    @property
+    def last_rho_e(self) -> np.ndarray | None:
+        density = self._ensure_density()
+        return None if density is None else density[1]
 
     def _parse_optional_params(
         self, params: np.ndarray
@@ -834,23 +923,42 @@ class KinematicModel:
             d_spacing, n_planes, bottom_amp, bottom_end, top_amp, top_end
         )
         debye_waller = np.exp(self.debye_waller_coeff * (self.q / (4.0 * np.pi)) ** 2)
+        sin_theta = np.clip(np.abs(self.q) * self.wavelength / (4.0 * np.pi), 1e-12, 1.0)
+        alpha = self.mu / sin_theta
+        top_z = float(np.max(positions))
+        atom_depth = np.maximum(0.0, top_z - positions)
+        attenuation = np.exp(-alpha[:, np.newaxis] * atom_depth[np.newaxis, :])
         structure_factor = np.sum(
-            np.exp(1j * self.q[:, np.newaxis] * positions[np.newaxis, :]), axis=1
+            np.exp(1j * self.q[:, np.newaxis] * positions[np.newaxis, :]) * attenuation,
+            axis=1,
         )
-        intensity = np.abs(debye_waller * self.f * structure_factor) ** 2
+        planar_density = self.density * d_spacing
+        safe_q = np.where(self.q == 0.0, 1.0, self.q)
+        amplitude = (
+            -1j
+            * 4.0
+            * np.pi
+            * R0_ANGSTROM
+            * planar_density
+            * debye_waller
+            * (self.f / safe_q)
+            * structure_factor
+        )
+        if np.any(self.q == 0.0):
+            amplitude = np.where(self.q == 0.0, 0.0 + 0.0j, amplitude)
         theta = np.rad2deg(
             np.arcsin(np.clip(self.q * self.wavelength / (4.0 * np.pi), -1.0, 1.0))
         )
-        tau = positions[-1] * 1e-10
-        absorption = 1.0 - np.exp(-2.0 * np.abs(self.mu) * tau / sind(theta))
         polarization = (
             1.0
             + np.cos(np.deg2rad(4.0)) ** 2 * np.cos(np.deg2rad(2.0 * theta)) ** 2
         ) / (1.0 + np.cos(np.deg2rad(4.0)) ** 2)
-        lorentz = 1.0 / sind(2.0 * theta)
-        return gauss_conv(self.q, intensity, resolution) * absorption * polarization * lorentz
+        intensity = np.abs(amplitude) ** 2 * polarization
+        return gauss_conv(self.q, intensity, resolution)
 
     def predict(self, params: np.ndarray) -> np.ndarray:
+        self._last_params = np.asarray(params, dtype=float).copy()
+        self._cached_density = None
         d_spacing, n_planes, resolution, amplitude, bkg_a, bkg_b, bkg_c = params[:7]
         (
             substrate_intensity,
@@ -959,10 +1067,10 @@ def kinematic_bounds_and_start(
         )
         planes = (sample.thickness / d0, 0.60 * sample.thickness / d0, 1.20 * sample.thickness / d0)
         resolution = (0.005, 0.005 / 20.0, 0.005 * 5.0)
-        scale = (0.0069, 1e-3, 0.05)
-        bkg_a = (0.0, -3.0, 3.0)
-        bkg_b = (0.1, 0.0, 3.0)
-        bkg_c = (0.0, -3.0, 3.0)
+        scale = (5000.8437, 50.0, 1_000_000.0)
+        bkg_a = (5.1469e-4, -0.1, 0.1)
+        bkg_b = (1.2366e-7, 0.0, 0.1)
+        bkg_c = (0.0, -0.1, 0.1)
     else:
         d_spacing = kinematic_settings["d_spacing"]
         planes = kinematic_settings["planes"]
@@ -1143,8 +1251,15 @@ def validate_direction(name: str, direction: int) -> None:
 
 
 def validate_poscar(name: str, filename: str) -> None:
-    if filename not in POSCAR_FILES:
+    if not filename or not str(filename).strip():
         raise ValueError(f"{name}: choose an available POSCAR file")
+    path = resolve_poscar_path(str(filename).strip())
+    if not path.is_file():
+        raise ValueError(f"{name}: POSCAR file not found: {filename}")
+    try:
+        read_poscar(path)
+    except ValueError as exc:
+        raise ValueError(f"{name}: {exc}") from exc
 
 
 def optional_param_summary(
@@ -1269,6 +1384,7 @@ class FitApp:
         self.preview_data_path: Path | None = None
         self.superlattice_data_preview = False
         self.updating_twotheta_window = False
+        self._plot_view_key: tuple[object, ...] | None = None
 
         self.sample_var = tk.StringVar(value="Fe 10 nm")
         self.model_var = tk.StringVar(value="Dynamic")
@@ -1297,18 +1413,18 @@ class FitApp:
         self.kin_resolution_start_var = tk.StringVar(value="0.005")
         self.kin_resolution_min_var = tk.StringVar(value="0.00025")
         self.kin_resolution_max_var = tk.StringVar(value="0.025")
-        self.kin_scale_start_var = tk.StringVar(value="0.0069")
-        self.kin_scale_min_var = tk.StringVar(value="0.001")
-        self.kin_scale_max_var = tk.StringVar(value="0.05")
-        self.kin_bkg_a_start_var = tk.StringVar(value="0.0")
-        self.kin_bkg_a_min_var = tk.StringVar(value="-3.0")
-        self.kin_bkg_a_max_var = tk.StringVar(value="3.0")
-        self.kin_bkg_b_start_var = tk.StringVar(value="0.1")
+        self.kin_scale_start_var = tk.StringVar(value="5000.8437")
+        self.kin_scale_min_var = tk.StringVar(value="50.0")
+        self.kin_scale_max_var = tk.StringVar(value="1000000.0")
+        self.kin_bkg_a_start_var = tk.StringVar(value="5.1469e-4")
+        self.kin_bkg_a_min_var = tk.StringVar(value="-0.1")
+        self.kin_bkg_a_max_var = tk.StringVar(value="0.1")
+        self.kin_bkg_b_start_var = tk.StringVar(value="1.2366e-7")
         self.kin_bkg_b_min_var = tk.StringVar(value="0.0")
-        self.kin_bkg_b_max_var = tk.StringVar(value="3.0")
+        self.kin_bkg_b_max_var = tk.StringVar(value="0.1")
         self.kin_bkg_c_start_var = tk.StringVar(value="0.0")
-        self.kin_bkg_c_min_var = tk.StringVar(value="-3.0")
-        self.kin_bkg_c_max_var = tk.StringVar(value="3.0")
+        self.kin_bkg_c_min_var = tk.StringVar(value="-0.1")
+        self.kin_bkg_c_max_var = tk.StringVar(value="0.1")
         self.kin_debye_var = tk.StringVar(value=f"{SAMPLES['Fe 10 nm'].debye_waller_coeff:.6g}")
         self.kin_d_fit_var = tk.StringVar(value="")
         self.kin_planes_fit_var = tk.StringVar(value="")
@@ -1466,6 +1582,12 @@ class FitApp:
         self.stack_row_specs: list[dict[str, object]] = []
         self.stack_row_roles: list[str] = []
         self.stack_structure_indicators: list[RangeIndicator] = []
+        self.stack_structure_combos: list[ttk.Combobox] = []
+        self.stack_substrate_rough_start_var = tk.StringVar(value="0.0")
+        self.stack_substrate_rough_min_var = tk.StringVar(value="0.0")
+        self.stack_substrate_rough_max_var = tk.StringVar(value="5.0")
+        self.stack_substrate_rough_fit_var = tk.StringVar(value="")
+        self.stack_substrate_rough_fit_enabled_var = tk.BooleanVar(value=False)
 
         self._set_sample_layer_defaults(SAMPLES[self.sample_var.get()])
         self._set_sample_kinematic_defaults(SAMPLES[self.sample_var.get()])
@@ -1647,6 +1769,18 @@ class FitApp:
             font=("TkDefaultFont", 17, "bold"),
         ).pack(anchor="w")
         ttk.Label(brand_text, text="Laue oscillation analysis").pack(anchor="w")
+        brand_actions = ttk.Frame(brand_frame, style="Panel.TFrame")
+        brand_actions.pack(side=tk.RIGHT)
+        ttk.Button(
+            brand_actions,
+            text="Crystal / VASP viewer...",
+            command=lambda: self._open_crystal_viewer(),
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            brand_actions,
+            text="About",
+            command=self._show_launch_dialog,
+        ).pack(side=tk.LEFT)
 
         run_frame = ttk.LabelFrame(sidebar, text="Simulation and fit setup")
         run_frame.pack(fill=tk.X)
@@ -1963,16 +2097,25 @@ class FitApp:
         add_tooltip(
             ttk.Label(self.dynamic_film_frame, text="Structure file"), "structure_file"
         ).grid(row=0, column=0, sticky="w")
-        add_tooltip(
-            ttk.Combobox(
-                self.dynamic_film_frame,
-                textvariable=self.film_filename_var,
-                values=POSCAR_FILES,
-                state="readonly",
-                width=18,
+        self.film_structure_combo = ttk.Combobox(
+            self.dynamic_film_frame,
+            textvariable=self.film_filename_var,
+            values=available_poscar_files(),
+            state="readonly",
+            width=18,
+        )
+        add_tooltip(self.film_structure_combo, "structure_file").grid(
+            row=0, column=2, columnspan=3, sticky="ew"
+        )
+        ttk.Button(
+            self.dynamic_film_frame,
+            text="View...",
+            command=lambda: self._open_crystal_viewer(
+                self.film_filename_var.get(),
+                target_var=self.film_filename_var,
+                direction_var=self.film_direction_var,
             ),
-            "structure_file",
-        ).grid(row=0, column=2, columnspan=3, sticky="ew")
+        ).grid(row=0, column=5, sticky="ew", padx=(4, 0))
         add_tooltip(
             ttk.Label(self.dynamic_film_frame, text="Layer direction"), "layer_direction"
         ).grid(row=1, column=0, sticky="w")
@@ -2108,16 +2251,25 @@ class FitApp:
         add_tooltip(
             ttk.Label(self.dynamic_substrate_frame, text="Structure file"), "structure_file"
         ).grid(row=0, column=0, sticky="w")
-        add_tooltip(
-            ttk.Combobox(
-                self.dynamic_substrate_frame,
-                textvariable=self.substrate_filename_var,
-                values=POSCAR_FILES,
-                state="readonly",
-                width=18,
+        self.substrate_structure_combo = ttk.Combobox(
+            self.dynamic_substrate_frame,
+            textvariable=self.substrate_filename_var,
+            values=available_poscar_files(),
+            state="readonly",
+            width=18,
+        )
+        add_tooltip(self.substrate_structure_combo, "structure_file").grid(
+            row=0, column=1, sticky="ew"
+        )
+        ttk.Button(
+            self.dynamic_substrate_frame,
+            text="View...",
+            command=lambda: self._open_crystal_viewer(
+                self.substrate_filename_var.get(),
+                target_var=self.substrate_filename_var,
+                direction_var=self.substrate_direction_var,
             ),
-            "structure_file",
-        ).grid(row=0, column=1, sticky="ew")
+        ).grid(row=0, column=2, sticky="w", padx=(4, 0))
         substrate_controls = [
             ("Layer direction", self.substrate_direction_var, ("1", "2", "3"), "layer_direction"),
             ("Number of layers", self.substrate_n_var, None, "substrate_layers"),
@@ -2496,6 +2648,43 @@ class FitApp:
                 stack_strain_window, width=event.width
             ),
         )
+
+        stack_roughness_panel = ttk.Frame(stack_tabs, padding=8, style="Panel.TFrame")
+        stack_tabs.add(stack_roughness_panel, text="Roughness")
+        stack_roughness_scroller = ttk.Frame(stack_roughness_panel, style="Panel.TFrame")
+        stack_roughness_scroller.pack(fill=tk.BOTH, expand=True)
+        self.stack_roughness_canvas = tk.Canvas(
+            stack_roughness_scroller,
+            height=260,
+            background=UI_COLORS["panel"],
+            highlightthickness=0,
+        )
+        stack_roughness_scrollbar = ttk.Scrollbar(
+            stack_roughness_scroller,
+            orient=tk.VERTICAL,
+            command=self.stack_roughness_canvas.yview,
+        )
+        self.stack_roughness_canvas.configure(yscrollcommand=stack_roughness_scrollbar.set)
+        self.stack_roughness_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        stack_roughness_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.stack_roughness_frame = ttk.Frame(
+            self.stack_roughness_canvas, style="Panel.TFrame"
+        )
+        stack_roughness_window = self.stack_roughness_canvas.create_window(
+            (0, 0), window=self.stack_roughness_frame, anchor="nw"
+        )
+        self.stack_roughness_frame.bind(
+            "<Configure>",
+            lambda _event: self.stack_roughness_canvas.configure(
+                scrollregion=self.stack_roughness_canvas.bbox("all")
+            ),
+        )
+        self.stack_roughness_canvas.bind(
+            "<Configure>",
+            lambda event: self.stack_roughness_canvas.itemconfigure(
+                stack_roughness_window, width=event.width
+            ),
+        )
         self._populate_stack_rows(self.stack_document)
 
         stack_calculation_panel = ttk.Frame(stack_tabs, padding=8, style="Panel.TFrame")
@@ -2717,6 +2906,11 @@ class FitApp:
         ).pack()
         ttk.Label(
             content,
+            text=f"Version {__version__}",
+            style="Status.TLabel",
+        ).pack(pady=(2, 0))
+        ttk.Label(
+            content,
             text=(
                 "The GenL Python version was developed by Vassilios Kapaklis "
                 "and Gunnar K. Palsson.\n\n"
@@ -2786,11 +2980,23 @@ class FitApp:
         def redraw(*_args: object) -> None:
             self._draw_range_indicator(indicator)
 
+        trace_ids: list[tuple[tk.Variable, str]] = []
         for variable in (start_var, min_var, max_var, fit_var, fit_enabled_var):
             if variable is None:
                 continue
-            variable.trace_add("write", redraw)
+            trace_ids.append((variable, variable.trace_add("write", redraw)))
+
+        def cleanup(_event: tk.Event | None = None) -> None:
+            for variable, trace_id in trace_ids:
+                try:
+                    variable.trace_remove("write", trace_id)
+                except tk.TclError:
+                    pass
+            if indicator in self.range_indicators:
+                self.range_indicators.remove(indicator)
+
         canvas.bind("<Configure>", lambda _event: self._draw_range_indicator(indicator))
+        canvas.bind("<Destroy>", cleanup, add="+")
         self._draw_range_indicator(indicator)
 
     def _parse_float_var(self, variable: tk.StringVar) -> float | None:
@@ -2801,6 +3007,8 @@ class FitApp:
 
     def _draw_range_indicator(self, indicator: RangeIndicator) -> None:
         canvas = indicator.canvas
+        if not canvas.winfo_exists():
+            return
         canvas.delete("all")
         width = max(canvas.winfo_width(), 96)
         height = max(canvas.winfo_height(), 20)
@@ -2876,14 +3084,68 @@ class FitApp:
         self.seed_var.set(str(seed))
         self.status_var.set(f"Generated optimizer seed: {seed}")
 
+    def _refresh_poscar_choices(self) -> None:
+        choices = available_poscar_files()
+        for combo in (
+            getattr(self, "film_structure_combo", None),
+            getattr(self, "substrate_structure_combo", None),
+            *self.stack_structure_combos,
+        ):
+            if combo is None:
+                continue
+            try:
+                if combo.winfo_exists():
+                    current = combo.get().strip()
+                    vals = choices if (not current or current in choices) else (*choices, current)
+                    combo.configure(values=vals)
+            except tk.TclError:
+                pass
+
+    def _open_crystal_viewer(
+        self,
+        filename: str | None = None,
+        *,
+        target_var: tk.StringVar | None = None,
+        direction_var: tk.StringVar | None = None,
+    ) -> VaspCrystalDialog:
+        initial = filename or (
+            self.film_filename_var.get()
+            if not self.stack_enabled_var.get()
+            else (
+                self.stack_row_vars[0]["filename"].get()
+                if self.stack_row_vars
+                else self.film_filename_var.get()
+            )
+        )
+
+        def on_select(selected_name: str, new_direction: int | None) -> None:
+            if target_var is not None:
+                target_var.set(selected_name)
+            if direction_var is not None and new_direction is not None:
+                direction_var.set(str(new_direction))
+            self._refresh_poscar_choices()
+            self._clear_fit_result_values()
+
+        dialog = VaspCrystalDialog(
+            self.root,
+            initial_filename=initial,
+            on_select_structure=on_select if target_var is not None else None,
+            on_structures_changed=self._refresh_poscar_choices,
+        )
+        dialog.transient(self.root)
+        return dialog
+
     def _populate_stack_rows(self, document: dict[str, object]) -> None:
         for indicator in self.stack_structure_indicators:
             if indicator in self.range_indicators:
                 self.range_indicators.remove(indicator)
         self.stack_structure_indicators.clear()
+        self.stack_structure_combos.clear()
         for child in self.stack_layers_frame.winfo_children():
             child.destroy()
         for child in self.stack_strain_frame.winfo_children():
+            child.destroy()
+        for child in self.stack_roughness_frame.winfo_children():
             child.destroy()
         self.stack_document = copy.deepcopy(document)
         self.stack_name_var.set(str(document["name"]))
@@ -2926,11 +3188,14 @@ class FitApp:
                 return max(0.0, value - 0.5), value + 0.5
             if key == "scale":
                 return 0.9, 1.1
+            if key == "sigma":
+                return 0.0, max(5.0, value + 1.0)
             for strain_key, _label, lower, upper in STACK_STRAIN_FIELDS:
                 if key == strain_key:
                     return lower, upper
             return 0.5, 1.5
 
+        poscar_choices = available_poscar_files()
         for index, (role, spec) in enumerate(
             zip(self.stack_row_roles, self.stack_row_specs)
         ):
@@ -2945,6 +3210,7 @@ class FitApp:
                 "dinterface": tk.StringVar(value=str(spec.get("dinterface", 0.0))),
                 "scale": tk.StringVar(value=str(spec.get("scale", 1.0))),
                 "area_scale": tk.StringVar(value=str(spec.get("area_scale", 1.0))),
+                "sigma": tk.StringVar(value=str(spec.get("sigma", 0.0))),
                 **{
                     key: tk.StringVar(value=str(spec.get(key, 0.0)))
                     for key, _label, _lower, _upper in STACK_STRAIN_FIELDS
@@ -2954,6 +3220,7 @@ class FitApp:
                 "dinterface",
                 "scale",
                 "area_scale",
+                "sigma",
                 *(field[0] for field in STACK_STRAIN_FIELDS),
             ):
                 value = float(variables[key].get())
@@ -2981,12 +3248,13 @@ class FitApp:
             structure_combo = ttk.Combobox(
                 self.stack_layers_frame,
                 textvariable=variables["filename"],
-                values=POSCAR_FILES,
+                values=poscar_choices,
                 state="readonly",
                 width=18,
             )
             structure_combo.grid(row=row, column=2, sticky="ew", padx=1, pady=1)
             add_tooltip(structure_combo, "layer_structure")
+            self.stack_structure_combos.append(structure_combo)
             direction_combo = ttk.Combobox(
                 self.stack_layers_frame,
                 textvariable=variables["direction"],
@@ -3003,6 +3271,15 @@ class FitApp:
             )
             unit_cells_entry.grid(row=row, column=4, sticky="ew", padx=1, pady=1)
             add_tooltip(unit_cells_entry, "unit_cells")
+            ttk.Button(
+                self.stack_layers_frame,
+                text="View...",
+                command=lambda v=variables: self._open_crystal_viewer(
+                    v["filename"].get(),
+                    target_var=v["filename"],
+                    direction_var=v["direction"],
+                ),
+            ).grid(row=row, column=6, sticky="ew", padx=1, pady=1)
 
             for offset, (key, label, tooltip_key) in enumerate(
                 (
@@ -3056,11 +3333,93 @@ class FitApp:
             ttk.Label(self.stack_strain_frame, text=label).grid(
                 row=0, column=column, sticky="ew", padx=1
             )
+            ttk.Label(self.stack_roughness_frame, text=label).grid(
+                row=0, column=column, sticky="ew", padx=1
+            )
+
+        # Substrate / interface roughness row (calculation.substrate_roughness)
+        ttk.Label(self.stack_roughness_frame, text="Substrate").grid(
+            row=1, column=0, sticky="w", padx=1, pady=2
+        )
+        add_tooltip(
+            ttk.Label(self.stack_roughness_frame, text="Interface σ (Å)"),
+            "stack_substrate_roughness",
+        ).grid(row=1, column=1, sticky="w", padx=1, pady=2)
+        add_tooltip(
+            ttk.Checkbutton(
+                self.stack_roughness_frame,
+                variable=self.stack_substrate_rough_fit_enabled_var,
+            ),
+            "fit",
+        ).grid(row=1, column=2, sticky="ew", padx=1, pady=2)
+        for column, variable in (
+            (3, self.stack_substrate_rough_start_var),
+            (4, self.stack_substrate_rough_min_var),
+            (5, self.stack_substrate_rough_max_var),
+        ):
+            ttk.Entry(
+                self.stack_roughness_frame,
+                textvariable=variable,
+                width=8,
+            ).grid(row=1, column=column, sticky="ew", padx=1, pady=2)
+        self._add_range_indicator(
+            self.stack_roughness_frame,
+            1,
+            "substrate interface roughness",
+            self.stack_substrate_rough_start_var,
+            self.stack_substrate_rough_min_var,
+            self.stack_substrate_rough_max_var,
+            self.stack_substrate_rough_fit_var,
+            self.stack_substrate_rough_fit_enabled_var,
+            column=6,
+        )
+        self.stack_structure_indicators.append(self.range_indicators[-1])
+
+        rough_row = 2
         strain_row = 1
         for role, variables in zip(self.stack_row_roles, self.stack_row_vars):
             if role == "substrate":
                 continue
             prefix = role if role == "capping" else variables["name"].get().strip()
+            ttk.Label(
+                self.stack_roughness_frame,
+                textvariable=variables["name"],
+            ).grid(row=rough_row, column=0, sticky="w", padx=1, pady=2)
+            add_tooltip(
+                ttk.Label(self.stack_roughness_frame, text="Thickness σ (cells)"),
+                "stack_thickness_roughness",
+            ).grid(row=rough_row, column=1, sticky="w", padx=1, pady=2)
+            add_tooltip(
+                ttk.Checkbutton(
+                    self.stack_roughness_frame,
+                    variable=variables["sigma_fit_enabled"],
+                ),
+                "fit",
+            ).grid(row=rough_row, column=2, sticky="ew", padx=1, pady=2)
+            for column, variable_key in (
+                (3, "sigma"),
+                (4, "sigma_min"),
+                (5, "sigma_max"),
+            ):
+                ttk.Entry(
+                    self.stack_roughness_frame,
+                    textvariable=variables[variable_key],
+                    width=8,
+                ).grid(row=rough_row, column=column, sticky="ew", padx=1, pady=2)
+            self._add_range_indicator(
+                self.stack_roughness_frame,
+                rough_row,
+                f"{prefix} thickness roughness",
+                variables["sigma"],
+                variables["sigma_min"],
+                variables["sigma_max"],
+                variables["sigma_fit"],
+                variables["sigma_fit_enabled"],
+                column=6,
+            )
+            self.stack_structure_indicators.append(self.range_indicators[-1])
+            rough_row += 1
+
             for offset, (key, label, _lower, _upper) in enumerate(STACK_STRAIN_FIELDS):
                 row = strain_row + offset
                 if offset == 0:
@@ -3113,24 +3472,16 @@ class FitApp:
             strain_row += len(STACK_STRAIN_FIELDS)
         self.stack_strain_frame.columnconfigure(1, weight=1)
         self.stack_strain_frame.columnconfigure(6, weight=1)
+        self.stack_roughness_frame.columnconfigure(1, weight=1)
+        self.stack_roughness_frame.columnconfigure(6, weight=1)
 
     def _stack_calculation_triplets(self) -> dict[str, tuple[float, float, float]]:
         model_variables = (
-            (
-                ("resolution", self.dynamic_resolution_start_var, self.dynamic_resolution_min_var, self.dynamic_resolution_max_var),
-                ("intensity_scale", self.dynamic_intensity_start_var, self.dynamic_intensity_min_var, self.dynamic_intensity_max_var),
-                ("background_a", self.dynamic_bkg_a_start_var, self.dynamic_bkg_a_min_var, self.dynamic_bkg_a_max_var),
-                ("background_b", self.dynamic_bkg_b_start_var, self.dynamic_bkg_b_min_var, self.dynamic_bkg_b_max_var),
-                ("background_c", self.dynamic_bkg_c_start_var, self.dynamic_bkg_c_min_var, self.dynamic_bkg_c_max_var),
-            )
-            if self.model_var.get() == "Dynamic"
-            else (
-                ("resolution", self.kin_resolution_start_var, self.kin_resolution_min_var, self.kin_resolution_max_var),
-                ("intensity_scale", self.kin_scale_start_var, self.kin_scale_min_var, self.kin_scale_max_var),
-                ("background_a", self.kin_bkg_a_start_var, self.kin_bkg_a_min_var, self.kin_bkg_a_max_var),
-                ("background_b", self.kin_bkg_b_start_var, self.kin_bkg_b_min_var, self.kin_bkg_b_max_var),
-                ("background_c", self.kin_bkg_c_start_var, self.kin_bkg_c_min_var, self.kin_bkg_c_max_var),
-            )
+            ("resolution", self.dynamic_resolution_start_var, self.dynamic_resolution_min_var, self.dynamic_resolution_max_var),
+            ("intensity_scale", self.dynamic_intensity_start_var, self.dynamic_intensity_min_var, self.dynamic_intensity_max_var),
+            ("background_a", self.dynamic_bkg_a_start_var, self.dynamic_bkg_a_min_var, self.dynamic_bkg_a_max_var),
+            ("background_b", self.dynamic_bkg_b_start_var, self.dynamic_bkg_b_min_var, self.dynamic_bkg_b_max_var),
+            ("background_c", self.dynamic_bkg_c_start_var, self.dynamic_bkg_c_min_var, self.dynamic_bkg_c_max_var),
         )
         return {
             name: (float(value.get()), float(minimum.get()), float(maximum.get()))
@@ -3169,12 +3520,16 @@ class FitApp:
             spec["dinterface"] = float(variables["dinterface"].get())
             spec["scale"] = float(variables["scale"].get())
             spec["area_scale"] = float(variables["area_scale"].get())
+            spec["sigma"] = float(variables["sigma"].get())
+            spec["roughness"] = spec["sigma"] > 0.0
             for key, _label, _lower, _upper in STACK_STRAIN_FIELDS:
                 spec[key] = float(variables[key].get())
             if spec["dinterface"] < 0 or spec["scale"] <= 0 or spec["area_scale"] <= 0:
                 raise ValueError(
                     f"{prefix} interface must be non-negative; scale and area scale must be positive"
                 )
+            if spec["sigma"] < 0:
+                raise ValueError(f"{prefix} thickness roughness must be non-negative")
             for key in ("dinterface", "scale", "area_scale"):
                 if not variables[f"{key}_fit_enabled"].get():
                     continue
@@ -3200,6 +3555,27 @@ class FitApp:
                     {"target": f"{prefix}.{key}", "min": values[1], "max": values[2]}
                 )
             if role != "substrate":
+                if variables["sigma_fit_enabled"].get():
+                    s_val = float(spec["sigma"])
+                    s_min = float(variables["sigma_min"].get())
+                    s_max = float(variables["sigma_max"].get())
+                    validate_start_min_max(
+                        f"{prefix} thickness roughness",
+                        s_val,
+                        s_min,
+                        s_max,
+                        allow_outside_start=allow_outside_start,
+                    )
+                    if s_min >= s_max:
+                        raise ValueError(f"{prefix} thickness roughness: min must be less than max")
+                    if s_min < 0:
+                        raise ValueError(f"{prefix} thickness roughness minimum must be non-negative")
+                    if allow_outside_start:
+                        spec["sigma"] = float(np.clip(s_val, s_min, s_max))
+                        spec["roughness"] = spec["sigma"] > 0.0
+                    fit_parameters.append(
+                        {"target": f"{prefix}.sigma", "min": s_min, "max": s_max}
+                    )
                 for key, label, _lower, _upper in STACK_STRAIN_FIELDS:
                     value = float(spec[key])
                     minimum = float(variables[f"{key}_min"].get())
@@ -3244,26 +3620,44 @@ class FitApp:
             document["capping_layer"] = capping_spec
 
         calculation = dict(document.get("calculation", {}))
-        if self.model_var.get() == "Dynamic":
-            calculation.update(
-                resolution=float(self.dynamic_resolution_start_var.get()),
-                intensity_scale=float(self.dynamic_intensity_start_var.get()),
-                background_a=float(self.dynamic_bkg_a_start_var.get()),
-                background_b=float(self.dynamic_bkg_b_start_var.get()),
-                background_c=float(self.dynamic_bkg_c_start_var.get()),
-            )
-        else:
-            calculation.update(
-                resolution=float(self.kin_resolution_start_var.get()),
-                intensity_scale=float(self.kin_scale_start_var.get()),
-                background_a=float(self.kin_bkg_a_start_var.get()),
-                background_b=float(self.kin_bkg_b_start_var.get()),
-                background_c=float(self.kin_bkg_c_start_var.get()),
-            )
         calculation.update(
+            resolution=float(self.dynamic_resolution_start_var.get()),
+            intensity_scale=float(self.dynamic_intensity_start_var.get()),
+            background_a=float(self.dynamic_bkg_a_start_var.get()),
+            background_b=float(self.dynamic_bkg_b_start_var.get()),
+            background_c=float(self.dynamic_bkg_c_start_var.get()),
             density_slices=int(self.density_slices_var.get()),
             density_max_q0=float(self.density_max_q0_var.get()),
         )
+        substrate_rough = float(self.stack_substrate_rough_start_var.get())
+        substrate_rough_min = float(self.stack_substrate_rough_min_var.get())
+        substrate_rough_max = float(self.stack_substrate_rough_max_var.get())
+        if substrate_rough < 0:
+            raise ValueError("Superlattice substrate/interface roughness must be non-negative")
+        calculation["substrate_roughness"] = substrate_rough
+        if self.stack_substrate_rough_fit_enabled_var.get():
+            validate_start_min_max(
+                "substrate/interface roughness",
+                substrate_rough,
+                substrate_rough_min,
+                substrate_rough_max,
+                allow_outside_start=allow_outside_start,
+            )
+            if substrate_rough_min >= substrate_rough_max:
+                raise ValueError("Superlattice substrate/interface roughness: min must be less than max")
+            if substrate_rough_min < 0:
+                raise ValueError("Superlattice substrate/interface roughness minimum must be non-negative")
+            if allow_outside_start:
+                calculation["substrate_roughness"] = float(
+                    np.clip(substrate_rough, substrate_rough_min, substrate_rough_max)
+                )
+            fit_parameters.append(
+                {
+                    "target": "calculation.substrate_roughness",
+                    "min": substrate_rough_min,
+                    "max": substrate_rough_max,
+                }
+            )
         points_per_unit = float(self.stack_points_per_unit_var.get())
         if points_per_unit <= 0:
             raise ValueError("Superlattice simulation points per axis unit must be positive")
@@ -3301,7 +3695,8 @@ class FitApp:
                 }
             )
         document["calculation_ranges"] = {
-            name: [values[1], values[2]] for name, values in calculation_triplets.items()
+            **{name: [values[1], values[2]] for name, values in calculation_triplets.items()},
+            "substrate_roughness": [substrate_rough_min, substrate_rough_max],
         }
         document["fit_parameters"] = fit_parameters
         StackDefinition(Path(self.stack_path_var.get()), document)
@@ -3315,28 +3710,32 @@ class FitApp:
         }
         for name, variable in self.stack_calculation_fit_enabled_vars.items():
             variable.set(f"calculation.{name}" in fit_parameters)
+        calculation = document.get("calculation", {})
+        ranges = document.get("calculation_ranges", {})
+        self.stack_substrate_rough_fit_enabled_var.set("calculation.substrate_roughness" in fit_parameters)
+        sub_rough = float(calculation.get("substrate_roughness", 0.0))
+        self.stack_substrate_rough_start_var.set(f"{sub_rough:g}")
+        sub_rough_param = fit_parameters.get("calculation.substrate_roughness")
+        sub_rough_range = ranges.get("substrate_roughness")
+        if sub_rough_param is not None:
+            sub_rough_range = [sub_rough_param["min"], sub_rough_param["max"]]
+        if isinstance(sub_rough_range, list) and len(sub_rough_range) == 2:
+            self.stack_substrate_rough_min_var.set(str(sub_rough_range[0]))
+            self.stack_substrate_rough_max_var.set(str(sub_rough_range[1]))
+        else:
+            self.stack_substrate_rough_min_var.set("0.0")
+            self.stack_substrate_rough_max_var.set(f"{max(5.0, sub_rough + 1.0):g}")
         if not sync_calculation:
             return
         model = str(document.get("model", "kinematic")).title()
         self.model_var.set(model)
         self.wavelength_var.set(str(document.get("wavelength", CU_K_ALPHA_WAVELENGTH)))
-        calculation = document.get("calculation", {})
         targets = (
-            (
-                self.dynamic_resolution_start_var,
-                self.dynamic_intensity_start_var,
-                self.dynamic_bkg_a_start_var,
-                self.dynamic_bkg_b_start_var,
-                self.dynamic_bkg_c_start_var,
-            )
-            if model == "Dynamic"
-            else (
-                self.kin_resolution_start_var,
-                self.kin_scale_start_var,
-                self.kin_bkg_a_start_var,
-                self.kin_bkg_b_start_var,
-                self.kin_bkg_c_start_var,
-            )
+            self.dynamic_resolution_start_var,
+            self.dynamic_intensity_start_var,
+            self.dynamic_bkg_a_start_var,
+            self.dynamic_bkg_b_start_var,
+            self.dynamic_bkg_c_start_var,
         )
         for variable, key in zip(
             targets,
@@ -3361,25 +3760,13 @@ class FitApp:
         step = calculation.get("q_step" if self._axis_is_q() else "twotheta_step")
         if step is not None and float(step) > 0:
             self.stack_points_per_unit_var.set(f"{1.0 / float(step):.8g}")
-        ranges = document.get("calculation_ranges", {})
-        model_range_variables = (
-            {
-                "resolution": (self.dynamic_resolution_min_var, self.dynamic_resolution_max_var),
-                "intensity_scale": (self.dynamic_intensity_min_var, self.dynamic_intensity_max_var),
-                "background_a": (self.dynamic_bkg_a_min_var, self.dynamic_bkg_a_max_var),
-                "background_b": (self.dynamic_bkg_b_min_var, self.dynamic_bkg_b_max_var),
-                "background_c": (self.dynamic_bkg_c_min_var, self.dynamic_bkg_c_max_var),
-            }
-            if model == "Dynamic"
-            else {
-                "resolution": (self.kin_resolution_min_var, self.kin_resolution_max_var),
-                "intensity_scale": (self.kin_scale_min_var, self.kin_scale_max_var),
-                "background_a": (self.kin_bkg_a_min_var, self.kin_bkg_a_max_var),
-                "background_b": (self.kin_bkg_b_min_var, self.kin_bkg_b_max_var),
-                "background_c": (self.kin_bkg_c_min_var, self.kin_bkg_c_max_var),
-            }
-        )
-        range_variables = model_range_variables
+        range_variables = {
+            "resolution": (self.dynamic_resolution_min_var, self.dynamic_resolution_max_var),
+            "intensity_scale": (self.dynamic_intensity_min_var, self.dynamic_intensity_max_var),
+            "background_a": (self.dynamic_bkg_a_min_var, self.dynamic_bkg_a_max_var),
+            "background_b": (self.dynamic_bkg_b_min_var, self.dynamic_bkg_b_max_var),
+            "background_c": (self.dynamic_bkg_c_min_var, self.dynamic_bkg_c_max_var),
+        }
         range_value_variables = {
             "resolution": targets[0],
             "intensity_scale": targets[1],
@@ -3572,21 +3959,11 @@ class FitApp:
 
     def _sync_stack_calculation_controls(self, is_dynamic: bool) -> None:
         variable_rows = (
-            (
-                (self.dynamic_resolution_start_var, self.dynamic_resolution_min_var, self.dynamic_resolution_max_var),
-                (self.dynamic_intensity_start_var, self.dynamic_intensity_min_var, self.dynamic_intensity_max_var),
-                (self.dynamic_bkg_a_start_var, self.dynamic_bkg_a_min_var, self.dynamic_bkg_a_max_var),
-                (self.dynamic_bkg_b_start_var, self.dynamic_bkg_b_min_var, self.dynamic_bkg_b_max_var),
-                (self.dynamic_bkg_c_start_var, self.dynamic_bkg_c_min_var, self.dynamic_bkg_c_max_var),
-            )
-            if is_dynamic
-            else (
-                (self.kin_resolution_start_var, self.kin_resolution_min_var, self.kin_resolution_max_var),
-                (self.kin_scale_start_var, self.kin_scale_min_var, self.kin_scale_max_var),
-                (self.kin_bkg_a_start_var, self.kin_bkg_a_min_var, self.kin_bkg_a_max_var),
-                (self.kin_bkg_b_start_var, self.kin_bkg_b_min_var, self.kin_bkg_b_max_var),
-                (self.kin_bkg_c_start_var, self.kin_bkg_c_min_var, self.kin_bkg_c_max_var),
-            )
+            (self.dynamic_resolution_start_var, self.dynamic_resolution_min_var, self.dynamic_resolution_max_var),
+            (self.dynamic_intensity_start_var, self.dynamic_intensity_min_var, self.dynamic_intensity_max_var),
+            (self.dynamic_bkg_a_start_var, self.dynamic_bkg_a_min_var, self.dynamic_bkg_a_max_var),
+            (self.dynamic_bkg_b_start_var, self.dynamic_bkg_b_min_var, self.dynamic_bkg_b_max_var),
+            (self.dynamic_bkg_c_start_var, self.dynamic_bkg_c_min_var, self.dynamic_bkg_c_max_var),
         )
         for value_entry, min_entry, max_entry, indicator, variables in zip(
             self.stack_calculation_entries,
@@ -3603,7 +3980,7 @@ class FitApp:
             indicator.min_var = min_var
             indicator.max_var = max_var
             self._draw_range_indicator(indicator)
-        self._set_widgets_enabled(self.stack_dynamic_calculation_widgets, is_dynamic)
+        self._set_widgets_enabled(self.stack_dynamic_calculation_widgets, True)
 
     def _redraw_stack_model_calculation_indicators(self, *_args: object) -> None:
         for indicator in self.stack_model_calculation_indicators:
@@ -4137,7 +4514,10 @@ class FitApp:
                 "Points per q unit" if self._axis_is_q() else "Points per degree"
             )
             self.updating_twotheta_window = False
-        self._schedule_data_preview()
+        if self.last_update is not None and not self.running:
+            self._apply_update(self.last_update)
+        else:
+            self._schedule_data_preview()
 
     def _on_wavelength_changed(self, *_args: object) -> None:
         self._clear_fit_result_values()
@@ -4165,18 +4545,18 @@ class FitApp:
         self.kin_resolution_start_var.set("0.005")
         self.kin_resolution_min_var.set("0.00025")
         self.kin_resolution_max_var.set("0.025")
-        self.kin_scale_start_var.set("0.0069")
-        self.kin_scale_min_var.set("0.001")
-        self.kin_scale_max_var.set("0.05")
-        self.kin_bkg_a_start_var.set("0.0")
-        self.kin_bkg_a_min_var.set("-3.0")
-        self.kin_bkg_a_max_var.set("3.0")
-        self.kin_bkg_b_start_var.set("0.1")
+        self.kin_scale_start_var.set("5000.8437")
+        self.kin_scale_min_var.set("50.0")
+        self.kin_scale_max_var.set("1000000.0")
+        self.kin_bkg_a_start_var.set("5.1469e-4")
+        self.kin_bkg_a_min_var.set("-0.1")
+        self.kin_bkg_a_max_var.set("0.1")
+        self.kin_bkg_b_start_var.set("1.2366e-7")
         self.kin_bkg_b_min_var.set("0.0")
-        self.kin_bkg_b_max_var.set("3.0")
+        self.kin_bkg_b_max_var.set("0.1")
         self.kin_bkg_c_start_var.set("0.0")
-        self.kin_bkg_c_min_var.set("-3.0")
-        self.kin_bkg_c_max_var.set("3.0")
+        self.kin_bkg_c_min_var.set("-0.1")
+        self.kin_bkg_c_max_var.set("0.1")
         self.kin_debye_var.set(f"{sample.debye_waller_coeff:.6g}")
         self.kin_substrate_d_start_var.set(f"{d0:.6g}")
         self.kin_substrate_d_min_var.set(f"{d0 * 0.995:.6g}")
@@ -4245,21 +4625,36 @@ class FitApp:
             self.root.after_cancel(self.preview_after_id)
         self.preview_after_id = self.root.after(250, self._draw_experimental_preview)
 
+    def _style_plot_axis(self, axis) -> None:
+        axis.tick_params(which="both", top=True, right=True, direction="in")
+        axis.grid(True, color=UI_COLORS["border"], alpha=0.55)
+
+    def _current_plot_view_key(self) -> tuple[object, ...]:
+        return (
+            bool(self.stack_enabled_var.get()),
+            self.axis_mode,
+            str(self.data_path_var.get()),
+            self.min_var.get().strip(),
+            self.max_var.get().strip(),
+        )
+
     def _draw_empty_plot(self) -> None:
         self.loss_axis.clear()
         self.loss_axis.set_xlabel("progress callback")
         self.loss_axis.set_ylabel("mean abs log10 error")
-        self.loss_axis.grid(True, color=UI_COLORS["border"], alpha=0.55)
+        self._style_plot_axis(self.loss_axis)
         self.fit_axis.clear()
         self.fit_axis.set_xlabel(self._axis_label())
         self.fit_axis.set_ylabel("intensity (cps)")
         self.fit_axis.set_yscale("log")
-        self.fit_axis.grid(True, color=UI_COLORS["border"], alpha=0.55)
+        self._style_plot_axis(self.fit_axis)
         self.density_axis.clear()
         self.density_axis.set_xlabel("z (A)")
         self.density_axis.set_ylabel("Re density")
-        self.density_axis.grid(True, color=UI_COLORS["border"], alpha=0.55)
-        self.canvas.draw_idle()
+        self._style_plot_axis(self.density_axis)
+        self._plot_view_key = None
+        self.canvas.draw()
+        self.plot_toolbar.update()
 
     def _draw_experimental_preview(self) -> None:
         self.preview_after_id = None
@@ -4314,26 +4709,28 @@ class FitApp:
         self.fit_axis.set_ylabel("intensity (cps)")
         self.fit_axis.set_title(f"{data_path.name}: experimental data")
         self.fit_axis.legend(loc="best")
-        self.fit_axis.grid(True, color=UI_COLORS["border"], alpha=0.55)
+        self._style_plot_axis(self.fit_axis)
 
         self.density_axis.clear()
         self.density_axis.text(
             0.5,
             0.5,
-            "electron density profile appears during dynamic fits",
+            "electron density profile appears after simulating or fitting",
             transform=self.density_axis.transAxes,
             ha="center",
             va="center",
         )
         self.density_axis.set_xlabel("z (A)")
         self.density_axis.set_ylabel("Re density")
-        self.density_axis.grid(True, color=UI_COLORS["border"], alpha=0.55)
+        self._style_plot_axis(self.density_axis)
 
         self.status_var.set(
             f"Loaded {data_path.name}: showing {len(twotheta)} of {len(all_twotheta)} data points from "
             f"{x_values[0]:.3f} to {x_values[-1]:.3f} {self._axis_label()}"
         )
-        self.canvas.draw_idle()
+        self._plot_view_key = self._current_plot_view_key()
+        self.canvas.draw()
+        self.plot_toolbar.update()
 
     def _format_fit_result(self, value: float) -> str:
         return f"{value:.6g}"
@@ -4371,9 +4768,11 @@ class FitApp:
                 "dinterface",
                 "scale",
                 "area_scale",
+                "sigma",
                 *(field[0] for field in STACK_STRAIN_FIELDS),
             ):
                 variables[f"{key}_fit"].set("")
+        self.stack_substrate_rough_fit_var.set("")
         for variable in self.stack_calculation_fit_vars.values():
             variable.set("")
 
@@ -4393,6 +4792,7 @@ class FitApp:
                 )
                 keys = ["dinterface", "scale", "area_scale"]
                 if role != "substrate":
+                    keys.append("sigma")
                     keys.extend(field[0] for field in STACK_STRAIN_FIELDS)
                 for key in keys:
                     target = f"{prefix}.{key}"
@@ -4407,23 +4807,13 @@ class FitApp:
                 for key, value in values.items()
                 if key.startswith("calculation.")
             }
-            calculation_start_vars = (
-                {
-                    "resolution": self.dynamic_resolution_start_var,
-                    "intensity_scale": self.dynamic_intensity_start_var,
-                    "background_a": self.dynamic_bkg_a_start_var,
-                    "background_b": self.dynamic_bkg_b_start_var,
-                    "background_c": self.dynamic_bkg_c_start_var,
-                }
-                if config["model"] == "Dynamic"
-                else {
-                    "resolution": self.kin_resolution_start_var,
-                    "intensity_scale": self.kin_scale_start_var,
-                    "background_a": self.kin_bkg_a_start_var,
-                    "background_b": self.kin_bkg_b_start_var,
-                    "background_c": self.kin_bkg_c_start_var,
-                }
-            )
+            calculation_start_vars = {
+                "resolution": self.dynamic_resolution_start_var,
+                "intensity_scale": self.dynamic_intensity_start_var,
+                "background_a": self.dynamic_bkg_a_start_var,
+                "background_b": self.dynamic_bkg_b_start_var,
+                "background_c": self.dynamic_bkg_c_start_var,
+            }
             for key, variable in calculation_start_vars.items():
                 if key in calculation_values:
                     result = self._format_fit_result(calculation_values[key])
@@ -4431,6 +4821,12 @@ class FitApp:
                     self.stack_calculation_fit_vars[key].set(result)
                 else:
                     self.stack_calculation_fit_vars[key].set("off")
+            if "substrate_roughness" in calculation_values:
+                result = self._format_fit_result(calculation_values["substrate_roughness"])
+                self.stack_substrate_rough_start_var.set(result)
+                self.stack_substrate_rough_fit_var.set(result)
+            else:
+                self.stack_substrate_rough_fit_var.set("off")
             self._redraw_range_indicators()
             return
         if config["model"] == "Kinematic":
@@ -5250,7 +5646,8 @@ class FitApp:
                     )
                 )
             )
-        dynamic_result = model.last_dynamic_result
+        density_z = model.last_z
+        density_rho_e = model.last_rho_e
         self.stack_document = document
         self.history_x.clear()
         self.history_y.clear()
@@ -5266,8 +5663,8 @@ class FitApp:
                 observed=observed,
                 predicted=predicted,
                 params=definition.start,
-                density_z=None if dynamic_result is None else dynamic_result.z,
-                density_rho_e=None if dynamic_result is None else dynamic_result.rho_e,
+                density_z=None if density_z is None else np.asarray(density_z),
+                density_rho_e=None if density_rho_e is None else np.asarray(density_rho_e),
                 show_observed=show_observed,
             )
         )
@@ -5868,6 +6265,15 @@ class FitApp:
         self.root.after(150, self._process_queue)
 
     def _apply_update(self, update: FitUpdate) -> None:
+        current_key = self._current_plot_view_key()
+        same_context = self._plot_view_key == current_key
+        saved_limits: dict[object, tuple[tuple[float, float], tuple[float, float]]] = {}
+        if same_context:
+            for axis in (self.loss_axis, self.fit_axis, self.density_axis):
+                has_data = bool(axis.lines or axis.collections)
+                if has_data and (not axis.get_autoscalex_on() or not axis.get_autoscaley_on()):
+                    saved_limits[axis] = (axis.get_xlim(), axis.get_ylim())
+
         self.last_update = update
         if self.active_fit_config is not None:
             self._set_fit_result_values(self.active_fit_config, update.params)
@@ -5915,10 +6321,14 @@ class FitApp:
         self.loss_axis.set_title(
             f"{update.phase}: cost={update.cost:.5g}" if update.show_observed else update.phase.title()
         )
-        self.loss_axis.grid(True, color=UI_COLORS["border"], alpha=0.55)
+        self._style_plot_axis(self.loss_axis)
 
         self.fit_axis.clear()
-        x_values = self._x_values(update.twotheta, update.q, CU_K_ALPHA_WAVELENGTH)
+        try:
+            wavelength = self._parse_wavelength()
+        except ValueError:
+            wavelength = CU_K_ALPHA_WAVELENGTH
+        x_values = self._x_values(update.twotheta, update.q, wavelength)
         if update.show_observed:
             self.fit_axis.plot(
                 x_values,
@@ -5939,7 +6349,7 @@ class FitApp:
         self.fit_axis.set_xlabel(self._axis_label())
         self.fit_axis.set_ylabel("intensity (cps)")
         self.fit_axis.legend(loc="best")
-        self.fit_axis.grid(True, color=UI_COLORS["border"], alpha=0.55)
+        self._style_plot_axis(self.fit_axis)
 
         self.density_axis.clear()
         if update.density_z is not None and update.density_rho_e is not None:
@@ -5962,15 +6372,29 @@ class FitApp:
             self.density_axis.text(
                 0.5,
                 0.5,
-                "electron density profile is available for dynamic fits",
+                "electron density profile appears after simulating or fitting",
                 transform=self.density_axis.transAxes,
                 ha="center",
                 va="center",
             )
         self.density_axis.set_xlabel("z (A)")
         self.density_axis.set_ylabel("Re density")
-        self.density_axis.grid(True, color=UI_COLORS["border"], alpha=0.55)
-        self.canvas.draw_idle()
+        self._style_plot_axis(self.density_axis)
+
+        self._plot_view_key = current_key
+        if saved_limits:
+            self.canvas.draw()
+            self.plot_toolbar.update()
+            self.plot_toolbar.push_current()
+            for axis, (xlim, ylim) in saved_limits.items():
+                axis.set_xlim(xlim)
+                axis.set_ylim(ylim)
+            self.plot_toolbar.push_current()
+            self.canvas.draw_idle()
+        else:
+            self.canvas.draw()
+            if not same_context or len(self.plot_toolbar._nav_stack) == 0:
+                self.plot_toolbar.update()
 
 
 def main() -> int:

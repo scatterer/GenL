@@ -50,6 +50,7 @@ class Instrument:
 @dataclass(frozen=True)
 class KinematicResult:
     refl: np.ndarray
+    amplitude: np.ndarray | None = None
 
 
 def calc_kinematic(
@@ -60,6 +61,8 @@ def calc_kinematic(
     instrument: Instrument | None = None,
     poscar_dir: str | Path | None = None,
     form_factor_dir: str | Path | None = None,
+    *,
+    absorption: bool = False,
 ) -> KinematicResult:
     """Calculate the GenL kinematic approximation for a stack of layers."""
 
@@ -68,6 +71,7 @@ def calc_kinematic(
     instrument = instrument or Instrument()
     total_amplitude = np.zeros_like(q, dtype=complex)
     strain: dict[int, np.ndarray] = {}
+    sin_theta = np.clip(np.abs(q) * wavelength / (4.0 * np.pi), 1e-12, 1.0)
 
     for layer_index, layer in enumerate(stack):
         pre_calc = layer.pre_calc_f
@@ -80,35 +84,55 @@ def calc_kinematic(
         scaling, area, unit_cell_volume = _layer_geometry(structure, layer)
         lattice_parameter = float(np.linalg.norm(scaling))
         atom_z = structure.positions @ scaling
-        f_by_atom, substrate_f, substrate_f0 = _atom_form_factors(
+        f_by_atom, substrate_f, layer_f0 = _atom_form_factors(
             q,
             wavelength,
             structure,
             atom_z,
             scaling,
             pre_calc,
-            layer_index == 0,
+            layer_index == 0 or absorption,
             form_factor_dir,
         )
         n_cells = matlab_round(layer.n)
+        if absorption:
+            mu_layer = 2.0 * R0_ANGSTROM * wavelength * abs(float(np.imag(layer_f0))) / unit_cell_volume
+            alpha_layer = mu_layer / sin_theta
+        else:
+            alpha_layer = None
 
         if layer_index == 0:
-            g = 4.0 * np.pi * substrate_f / unit_cell_volume * lattice_parameter * R0_ANGSTROM
-            with np.errstate(divide="ignore", invalid="ignore"):
+            if absorption and alpha_layer is not None:
+                substrate_top_z = float(np.max(atom_z))
+                sub_f = np.zeros_like(q, dtype=complex)
+                for atom_idx, z_val in enumerate(atom_z):
+                    atom_depth = max(0.0, substrate_top_z - float(z_val))
+                    sub_f = sub_f + f_by_atom[:, atom_idx] * np.exp(1j * q * z_val) * np.exp(
+                        -alpha_layer * atom_depth
+                    )
+                g = 4.0 * np.pi * sub_f / unit_cell_volume * lattice_parameter * R0_ANGSTROM
+                s_sub = _damped_lattice_sum_down(
+                    q * lattice_parameter, n_cells, alpha_layer * lattice_parameter
+                )
+                total_amplitude = total_amplitude - 1j * g * s_sub
+                last_atom_z = substrate_top_z
+            else:
+                g = 4.0 * np.pi * substrate_f / unit_cell_volume * lattice_parameter * R0_ANGSTROM
+                safe_q = np.where(q == 0.0, 1.0, q)
                 g0 = (
                     4.0
                     * np.pi
-                    * substrate_f0
+                    * layer_f0
                     / unit_cell_volume
                     * lattice_parameter
                     * R0_ANGSTROM
-                    / q
+                    / safe_q
                 )
-            layer_amplitude = _substrate_like_amplitude(
-                q, g, g0, lattice_parameter, n_cells, layer
-            )
-            total_amplitude = total_amplitude + layer_amplitude
-            last_atom_z = n_cells * lattice_parameter + float(np.max(atom_z))
+                layer_amplitude = _substrate_like_amplitude(
+                    q, g, g0, lattice_parameter, n_cells, layer
+                )
+                total_amplitude = total_amplitude + layer_amplitude
+                last_atom_z = n_cells * lattice_parameter + float(np.max(atom_z))
         else:
             if layer_index > 1:
                 last_atom_z = float(strain[layer_index - 1][-1])
@@ -123,29 +147,39 @@ def calc_kinematic(
                 stack,
                 f_by_atom,
                 unit_cell_volume,
+                alpha_layer=alpha_layer,
             )
             strain[layer_index] = strained
-            total_amplitude = total_amplitude + layer_amplitude
+            if alpha_layer is not None:
+                layer_thickness = max(0.0, float(np.max(strained)) - startz)
+                total_amplitude = np.exp(-alpha_layer * layer_thickness) * total_amplitude + layer_amplitude
+            else:
+                total_amplitude = total_amplitude + layer_amplitude
 
         layer.pre_calc_f = pre_calc
 
-    intensity = np.abs(total_amplitude) ** 2
+    if np.any(q == 0.0):
+        total_amplitude = np.where(q == 0.0, (1.0 + 0.0j) if absorption else (0.0 + 0.0j), total_amplitude)
+
     theta = instrument.theta
     if theta is None:
         theta = np.rad2deg(np.arcsin(np.clip(q * wavelength / (4.0 * np.pi), -1.0, 1.0)))
 
+    pol_factor = np.ones_like(q, dtype=float)
     if instrument.theta_m_path == 1:
         if control.pol == 1:
-            intensity = intensity * np.cos(np.deg2rad(theta * 2.0)) ** 2
+            pol_factor = np.cos(np.deg2rad(theta * 2.0)) ** 2
         elif control.pol == 2:
             numerator = 1.0 + (
                 np.cos(np.deg2rad(instrument.theta_m * 2.0)) ** 2
                 * np.cos(np.deg2rad(theta * 2.0)) ** 2
             )
             denominator = 1.0 + np.cos(np.deg2rad(instrument.theta_m * 2.0)) ** 2
-            intensity = intensity * numerator / denominator
+            pol_factor = numerator / denominator
 
-    return KinematicResult(refl=intensity)
+    polarized_amplitude = total_amplitude * np.sqrt(pol_factor)
+    intensity = np.abs(polarized_amplitude) ** 2
+    return KinematicResult(refl=intensity, amplitude=polarized_amplitude)
 
 
 def generate_strain(
@@ -229,12 +263,13 @@ def _atom_form_factors(
     atom_z: np.ndarray,
     scaling: np.ndarray,
     pre_calc: dict[str, Any],
-    calculate_substrate_terms: bool,
+    calculate_f0_sum: bool,
     form_factor_dir: str | Path | None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, complex]:
     f_by_atom = np.zeros((len(q), len(atom_z)), dtype=complex)
     substrate_f = np.zeros_like(q, dtype=complex)
-    substrate_f0 = np.zeros_like(q, dtype=complex)
+    layer_f0 = 0.0 + 0.0j
+    safe_q = np.where(q == 0.0, 1.0, q)
 
     atom_cursor = 0
     for element, count in zip(structure.types, structure.type_counts):
@@ -247,8 +282,7 @@ def _atom_form_factors(
                 1.0,
             )
             b_factor = debye_waller_prefactor(atomic_number)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                f_q = f_q * np.exp(-b_factor * (q / (4.0 * np.pi)) ** 2) / q
+            f_q = np.where(q == 0.0, 0.0 + 0.0j, f_q * np.exp(-b_factor * (q / (4.0 * np.pi)) ** 2) / safe_q)
             f0, _, _ = form_factors(
                 0.0,
                 read_form_factor_coefficients(atomic_number, wavelength, form_factor_dir),
@@ -259,14 +293,31 @@ def _atom_form_factors(
 
         for _ in range(int(count)):
             f_by_atom[:, atom_cursor] = element_cache["f"]
-            if calculate_substrate_terms:
+            if calculate_f0_sum:
                 substrate_f = substrate_f + element_cache["f"] * np.exp(
                     1j * q * (structure.positions[atom_cursor] @ scaling)
                 )
-                substrate_f0 = substrate_f0 + element_cache["f0"]
+                layer_f0 = layer_f0 + element_cache["f0"]
             atom_cursor += 1
 
-    return f_by_atom, substrate_f, substrate_f0
+    return f_by_atom, substrate_f, layer_f0
+
+
+def _damped_lattice_sum_down(
+    phi: np.ndarray,
+    n_cells: int,
+    gamma: np.ndarray,
+) -> np.ndarray:
+    phi_reduced = np.mod(np.real(phi) + np.pi, 2.0 * np.pi) - np.pi + 1j * np.imag(phi)
+    log_r = -gamma - 1j * phi_reduced
+    result = np.empty_like(phi, dtype=complex)
+    exact_one = log_r == 0.0
+    other = ~exact_one
+    if np.any(other):
+        result[other] = np.expm1(n_cells * log_r[other]) / np.expm1(log_r[other])
+    if np.any(exact_one):
+        result[exact_one] = float(n_cells)
+    return result
 
 
 def _substrate_like_amplitude(
@@ -282,23 +333,24 @@ def _substrate_like_amplitude(
         amplitudes = np.zeros((len(q), len(nvector)), dtype=complex)
         tally = 0.0
         for idx, (n_value, weight) in enumerate(zip(nvector, weights)):
+            phase_arg = q * lattice_parameter - 2.0 * g0
+            denom = 1.0 - np.exp(1j * phase_arg)
+            safe_denom = np.where(denom == 0.0, 1.0, denom)
+            ratio = np.where(denom == 0.0, float(n_value), (1.0 - np.exp(1j * phase_arg * n_value)) / safe_denom)
             amplitudes[:, idx] = (
                 np.exp(1j * q * layer.dinterface)
                 * -1j
                 * g
-                * (1.0 - np.exp(1j * (q * lattice_parameter - 2.0 * g0) * n_value))
-                / (1.0 - np.exp(1j * (q * lattice_parameter - 2.0 * g0)))
+                * ratio
             )
             amplitudes[:, idx] *= np.sqrt(weight)
             tally += np.sqrt(weight)
         return np.sum(amplitudes / tally, axis=1)
 
-    return (
-        -1j
-        * g
-        * (1.0 - np.exp(1j * q * lattice_parameter * n_cells))
-        / (1.0 - np.exp(1j * q * lattice_parameter))
-    )
+    denom = 1.0 - np.exp(1j * q * lattice_parameter)
+    safe_denom = np.where(denom == 0.0, 1.0, denom)
+    ratio = np.where(denom == 0.0, float(n_cells), (1.0 - np.exp(1j * q * lattice_parameter * n_cells)) / safe_denom)
+    return -1j * g * ratio
 
 
 def _layer_amplitude(
@@ -311,6 +363,8 @@ def _layer_amplitude(
     stack: list[Layer],
     f_by_atom: np.ndarray,
     unit_cell_volume: float,
+    *,
+    alpha_layer: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     layer = stack[layer_index]
     if layer.roughness:
@@ -329,6 +383,7 @@ def _layer_amplitude(
                 stack,
                 f_by_atom,
                 unit_cell_volume,
+                alpha_layer=alpha_layer,
             )
             amplitudes[:, idx] = layer_total
             amplitudes[:, idx] *= np.sqrt(weight)
@@ -345,6 +400,7 @@ def _layer_amplitude(
         stack,
         f_by_atom,
         unit_cell_volume,
+        alpha_layer=alpha_layer,
     )
 
 
@@ -358,14 +414,21 @@ def _calc_f(
     stack: list[Layer],
     f_by_atom: np.ndarray,
     unit_cell_volume: float,
+    *,
+    alpha_layer: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     position_vector, _, f_index = generate_strain(
         atom_z, lattice_parameter, n_cells, layer_index, startz, stack
     )
     pre_factor = -1j * 4.0 * np.pi * R0_ANGSTROM * lattice_parameter / unit_cell_volume
     weighted_f = f_by_atom * pre_factor
+    phase = np.exp(1j * q[:, np.newaxis] * position_vector[np.newaxis, :])
+    if alpha_layer is not None:
+        top_z = float(np.max(position_vector))
+        atom_depth = np.maximum(0.0, top_z - position_vector)
+        phase = phase * np.exp(-alpha_layer[:, np.newaxis] * atom_depth[np.newaxis, :])
     total = np.sum(
-        weighted_f[:, f_index] * np.exp(1j * q[:, np.newaxis] * position_vector[np.newaxis, :]),
+        weighted_f[:, f_index] * phase,
         axis=1,
     )
     return total, position_vector

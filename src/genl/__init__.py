@@ -1,5 +1,7 @@
 """Python core routines for GenL scattering simulations."""
 
+from importlib.metadata import PackageNotFoundError, version
+
 from .convolution import gauss_conv, pad_edge
 from .crystal import ProjectedStructure, project_structure, write_genl_projection
 from .form_factors import (
@@ -12,13 +14,22 @@ from .kinematic import Control, Instrument, KinematicResult, Layer, calc_kinemat
 from .dynamic import (
     DynamicResult,
     DynamicWorkspace,
+    build_dynamic_density_profile,
+    build_plane_density_profile,
     calc_dynamic_density,
+    roughness_distribution,
     validate_density_sampling,
 )
 from .poscar import PoscarStructure, read_poscar
 from .stack import STACK_FORMAT, STACK_VERSION, StackDefinition, StackModel
 
+try:
+    __version__ = version("genl")
+except PackageNotFoundError:  # pragma: no cover - fallback when running uninstalled
+    __version__ = "0.1.0"
+
 __all__ = [
+    "__version__",
     "Control",
     "DynamicResult",
     "DynamicWorkspace",
@@ -33,6 +44,8 @@ __all__ = [
     "STACK_VERSION",
     "StackDefinition",
     "StackModel",
+    "build_dynamic_density_profile",
+    "build_plane_density_profile",
     "calc_kinematic",
     "calc_dynamic_density",
     "form_factors",
@@ -41,6 +54,7 @@ __all__ = [
     "project_structure",
     "read_form_factor_coefficients",
     "read_poscar",
+    "roughness_distribution",
     "validate_density_sampling",
     "write_genl_projection",
 ]

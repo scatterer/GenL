@@ -5,7 +5,7 @@ import numpy as np
 from . import Control, DynamicResult, DynamicWorkspace, Instrument, Layer, calc_dynamic_density
 from .background import centered_polynomial_background
 from .convolution import gauss_conv
-from .kinematic import matlab_round
+from .dynamic import roughness_distribution
 from .paths import FORM_FACTOR_DIR, STRUCTURE_DIR
 
 
@@ -181,16 +181,3 @@ class DynamicModel:
         floor = max(np.min(self.observed[self.observed > 0]) * 0.1, 1e-12)
         predicted = np.maximum(predicted, floor)
         return float(np.mean(np.abs(np.log10(predicted) - np.log10(self.observed))))
-
-
-def roughness_distribution(n_planes: float, sigma: float) -> tuple[np.ndarray, np.ndarray]:
-    center = max(1, matlab_round(n_planes))
-    if sigma <= 0:
-        return np.array([center]), np.array([1.0])
-    n_values = np.arange(
-        max(1, matlab_round(center - 3.0 * sigma)),
-        max(1, matlab_round(center + 3.0 * sigma)) + 1,
-    )
-    weights = np.exp(-((n_values - center) ** 2) / (2.0 * sigma**2))
-    weights = weights / np.sum(weights)
-    return n_values, weights

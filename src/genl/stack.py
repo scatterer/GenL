@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from itertools import product
 import json
 from pathlib import Path
 from typing import Mapping
@@ -8,12 +9,19 @@ import numpy as np
 
 from .background import centered_polynomial_background
 from .convolution import gauss_conv
-from .dynamic import DynamicResult, DynamicWorkspace, calc_dynamic_density
+from .dynamic import (
+    DynamicResult,
+    DynamicWorkspace,
+    build_dynamic_density_profile,
+    calc_dynamic_density,
+    roughness_distribution,
+)
 from .kinematic import Control, Instrument, Layer, calc_kinematic
 from .paths import FORM_FACTOR_DIR, STRUCTURE_DIR
 
 STACK_FORMAT = "GenL sample stack"
 STACK_VERSION = 1
+_MAX_STACK_ROUGHNESS_REALIZATIONS = 125
 
 _LAYER_DEFAULTS = {
     "dinterface": 0.0,
@@ -48,6 +56,7 @@ _CALCULATION_DEFAULTS = {
     "vacuum_thickness": 5.0,
     "density_slices": 100,
     "density_max_q0": 30.0,
+    "substrate_roughness": 0.0,
 }
 
 
@@ -107,18 +116,95 @@ class StackDefinition:
             for item, value in zip(specs, values)
         }
 
-    def layers(self, parameters: np.ndarray | None = None) -> list[Layer]:
+    def layers(
+        self,
+        parameters: np.ndarray | None = None,
+        *,
+        unit_cell_overrides: Mapping[str, float] | None = None,
+        clear_roughness: bool = False,
+    ) -> list[Layer]:
         overrides = self.overrides(parameters)
+        if unit_cell_overrides:
+            for key, count in unit_cell_overrides.items():
+                overrides[f"{key}.unit_cells"] = float(count)
         substrate = self.document["substrate"]
         sequence = self.document["sequence"]
-        layers = [self._make_layer("substrate", substrate, overrides)]
+        layers = [
+            self._make_layer("substrate", substrate, overrides, clear_roughness=clear_roughness)
+        ]
         for _ in range(int(sequence["repetitions"])):
             for layer in sequence["layers"]:
-                layers.append(self._make_layer(str(layer["name"]), layer, overrides))
+                layers.append(
+                    self._make_layer(
+                        str(layer["name"]), layer, overrides, clear_roughness=clear_roughness
+                    )
+                )
         capping_layer = self.document.get("capping_layer")
         if capping_layer is not None:
-            layers.append(self._make_layer("capping", capping_layer, overrides))
+            layers.append(
+                self._make_layer(
+                    "capping", capping_layer, overrides, clear_roughness=clear_roughness
+                )
+            )
         return layers
+
+    def roughness_realizations(
+        self, parameters: np.ndarray | None = None
+    ) -> list[tuple[float, list[Layer]]]:
+        """Expand species-level Gaussian thickness roughness into clean layer stacks."""
+
+        overrides = self.overrides(parameters)
+        rough_species: list[tuple[str, np.ndarray, np.ndarray]] = []
+        for name, spec in self._layer_specs().items():
+            sigma = float(overrides.get(f"{name}.sigma", spec.get("sigma", 0.0)))
+            if sigma <= 0.0:
+                continue
+            if name == "substrate":
+                n_sub = float(overrides.get("substrate.unit_cells", spec["unit_cells"]))
+                if n_sub > 1000:
+                    raise ValueError(
+                        "Substrate thickness roughness is not supported for semi-infinite substrates; "
+                        "use Substrate/interface roughness sigma (A) instead"
+                    )
+            n_cells = float(overrides.get(f"{name}.unit_cells", spec["unit_cells"]))
+            n_values, weights = roughness_distribution(n_cells, sigma)
+            rough_species.append((name, n_values, weights))
+
+        if not rough_species:
+            return [(1.0, self.layers(parameters, clear_roughness=True))]
+
+        total = 1
+        for _name, n_values, _weights in rough_species:
+            total *= len(n_values)
+        if total > _MAX_STACK_ROUGHNESS_REALIZATIONS:
+            raise ValueError(
+                f"Too many superlattice roughness realizations ({total}); "
+                "reduce thickness sigma or number of simultaneously rough species"
+            )
+
+        realizations: list[tuple[float, list[Layer]]] = []
+        for combo in product(
+            *(
+                zip([name] * len(n_values), n_values, weights)
+                for name, n_values, weights in rough_species
+            )
+        ):
+            weight = 1.0
+            uc_overrides: dict[str, float] = {}
+            for name, n_val, w in combo:
+                weight *= float(w)
+                uc_overrides[name] = float(n_val)
+            realizations.append(
+                (
+                    weight,
+                    self.layers(
+                        parameters,
+                        unit_cell_overrides=uc_overrides,
+                        clear_roughness=True,
+                    ),
+                )
+            )
+        return realizations
 
     def calculation(self, parameters: np.ndarray | None = None) -> dict[str, object]:
         values = dict(_CALCULATION_DEFAULTS)
@@ -195,6 +281,8 @@ class StackDefinition:
         name: str,
         spec: Mapping[str, object],
         overrides: Mapping[str, float],
+        *,
+        clear_roughness: bool = False,
     ) -> Layer:
         def value(field: str) -> object:
             return overrides.get(
@@ -202,6 +290,8 @@ class StackDefinition:
                 spec.get(field, _LAYER_DEFAULTS.get(field)),
             )
 
+        sigma = 0.0 if clear_roughness else float(value("sigma"))
+        roughness = False if clear_roughness else (bool(value("roughness")) or sigma > 0.0)
         return Layer(
             direction=int(spec["direction"]),
             n=float(value("unit_cells")),
@@ -209,8 +299,8 @@ class StackDefinition:
             dinterface=float(value("dinterface")),
             scale=float(value("scale")),
             area_scale=float(value("area_scale")),
-            roughness=bool(value("roughness")),
-            sigma=float(value("sigma")),
+            roughness=roughness,
+            sigma=sigma,
             bottom_strain_amplitude=float(value("bottom_strain_amplitude")),
             bottom_strain_end=float(value("bottom_strain_end")),
             top_strain_amplitude=float(value("top_strain_amplitude")),
@@ -296,47 +386,186 @@ class StackModel:
         self.q = 4.0 * np.pi / definition.wavelength * np.sin(np.deg2rad(self.twotheta / 2.0))
         self.workspace = DynamicWorkspace()
         self.last_dynamic_result: DynamicResult | None = None
+        self._last_dynamic_z: np.ndarray | None = None
+        self._last_dynamic_rho_e: np.ndarray | None = None
+        self._last_kinematic_state: tuple[list[tuple[float, list[Layer]]], dict[str, object]] | None = None
+        self._cached_kinematic_density: tuple[np.ndarray, np.ndarray] | None = None
+
+    def _ensure_kinematic_density(self) -> tuple[np.ndarray, np.ndarray] | None:
+        if self._cached_kinematic_density is not None:
+            return self._cached_kinematic_density
+        if self._last_kinematic_state is None:
+            return None
+        realizations, calculation = self._last_kinematic_state
+        q_max = float(np.max(np.abs(self.q))) if self.q.size else 0.0
+        vacuum = float(calculation["vacuum_thickness"])
+        slices = int(calculation["density_slices"])
+        max_q0 = float(calculation["density_max_q0"])
+        if len(realizations) == 1:
+            z, rho_e, _diag = build_dynamic_density_profile(
+                self.definition.wavelength,
+                realizations[0][1],
+                poscar_dir=STRUCTURE_DIR,
+                form_factor_dir=FORM_FACTOR_DIR,
+                vacuum_thick=vacuum,
+                slices=slices,
+                max_q0=max_q0,
+                workspace=self.workspace,
+                q_data_max=q_max,
+            )
+            self._cached_kinematic_density = (z, rho_e)
+            return self._cached_kinematic_density
+
+        profiles = [
+            (
+                weight,
+                *build_dynamic_density_profile(
+                    self.definition.wavelength,
+                    layers,
+                    poscar_dir=STRUCTURE_DIR,
+                    form_factor_dir=FORM_FACTOR_DIR,
+                    vacuum_thick=vacuum,
+                    slices=slices,
+                    max_q0=max_q0,
+                    workspace=self.workspace,
+                    q_data_max=q_max,
+                )[:2],
+            )
+            for weight, layers in realizations
+        ]
+        longest = max(profiles, key=lambda item: len(item[1]))
+        z_out = longest[1]
+        rho_out = np.zeros_like(longest[2])
+        for weight, _z_i, rho_i in profiles:
+            rho_out[: len(rho_i)] += weight * rho_i
+        self._cached_kinematic_density = (z_out, rho_out)
+        return self._cached_kinematic_density
 
     @property
     def last_z(self) -> np.ndarray | None:
-        return None if self.last_dynamic_result is None else self.last_dynamic_result.z
+        if self.model == "dynamic":
+            if self._last_dynamic_z is not None:
+                return self._last_dynamic_z
+            return None if self.last_dynamic_result is None else self.last_dynamic_result.z
+        density = self._ensure_kinematic_density()
+        return None if density is None else density[0]
 
     @property
     def last_rho_e(self) -> np.ndarray | None:
-        return None if self.last_dynamic_result is None else self.last_dynamic_result.rho_e
+        if self.model == "dynamic":
+            if self._last_dynamic_rho_e is not None:
+                return self._last_dynamic_rho_e
+            return None if self.last_dynamic_result is None else self.last_dynamic_result.rho_e
+        density = self._ensure_kinematic_density()
+        return None if density is None else density[1]
 
     def predict(self, parameters: np.ndarray | None = None) -> np.ndarray:
-        layers = self.definition.layers(parameters)
+        realizations = self.definition.roughness_realizations(parameters)
         calculation = self.definition.calculation(parameters)
-        control = Control(pol=int(calculation["polarization"]), model=self.model)
-        instrument = Instrument(theta_m=float(calculation["theta_m"]), theta=self.twotheta / 2.0)
+        pol = int(calculation["polarization"])
+        theta_m = float(calculation["theta_m"])
+        control = Control(pol=pol, model=self.model)
+        instrument = Instrument(theta_m=theta_m, theta=self.twotheta / 2.0)
+
         if self.model == "dynamic":
-            self.last_dynamic_result = calc_dynamic_density(
-                self.q,
-                self.definition.wavelength,
-                layers,
-                control,
-                instrument,
-                poscar_dir=STRUCTURE_DIR,
-                form_factor_dir=FORM_FACTOR_DIR,
-                vacuum_thick=float(calculation["vacuum_thickness"]),
-                slices=int(calculation["density_slices"]),
-                max_q0=float(calculation["density_max_q0"]),
-                propagation_backend="reflection",
-                workspace=self.workspace,
-            )
-            scattering = self.last_dynamic_result.refl
+            self._last_kinematic_state = None
+            self._cached_kinematic_density = None
+            if len(realizations) == 1:
+                self.last_dynamic_result = calc_dynamic_density(
+                    self.q,
+                    self.definition.wavelength,
+                    realizations[0][1],
+                    control,
+                    instrument,
+                    poscar_dir=STRUCTURE_DIR,
+                    form_factor_dir=FORM_FACTOR_DIR,
+                    vacuum_thick=float(calculation["vacuum_thickness"]),
+                    slices=int(calculation["density_slices"]),
+                    max_q0=float(calculation["density_max_q0"]),
+                    propagation_backend="reflection",
+                    workspace=self.workspace,
+                )
+                self._last_dynamic_z = self.last_dynamic_result.z
+                self._last_dynamic_rho_e = self.last_dynamic_result.rho_e
+                scattering = self.last_dynamic_result.refl
+            else:
+                results = [
+                    (
+                        weight,
+                        calc_dynamic_density(
+                            self.q,
+                            self.definition.wavelength,
+                            layers,
+                            control,
+                            instrument,
+                            poscar_dir=STRUCTURE_DIR,
+                            form_factor_dir=FORM_FACTOR_DIR,
+                            vacuum_thick=float(calculation["vacuum_thickness"]),
+                            slices=int(calculation["density_slices"]),
+                            max_q0=float(calculation["density_max_q0"]),
+                            propagation_backend="reflection",
+                            workspace=self.workspace,
+                        ),
+                    )
+                    for weight, layers in realizations
+                ]
+                longest = max(results, key=lambda item: len(item[1].z))[1]
+                self.last_dynamic_result = longest
+                rho_e = np.zeros_like(longest.rho_e)
+                for weight, result in results:
+                    rho_e[: len(result.rho_e)] += weight * result.rho_e
+                self._last_dynamic_z = longest.z
+                self._last_dynamic_rho_e = rho_e
+                if pol == 0:
+                    amp = sum(weight * result.amplitude_s for weight, result in results)  # type: ignore[arg-type]
+                    scattering = np.abs(amp) ** 2
+                elif pol == 1:
+                    amp = sum(weight * result.amplitude_p for weight, result in results)  # type: ignore[arg-type]
+                    scattering = np.abs(amp) ** 2
+                elif pol == 2:
+                    amp_s = sum(weight * result.amplitude_s for weight, result in results)  # type: ignore[arg-type]
+                    amp_p = sum(weight * result.amplitude_p for weight, result in results)  # type: ignore[arg-type]
+                    mono = np.cos(np.deg2rad(theta_m * 2.0)) ** 2
+                    scattering = (np.abs(amp_s) ** 2 + mono * np.abs(amp_p) ** 2) / (1.0 + mono)
+                else:
+                    raise ValueError("control.pol must be 0, 1, or 2")
         else:
             self.last_dynamic_result = None
-            scattering = calc_kinematic(
-                self.q,
-                self.definition.wavelength,
-                layers,
-                control,
-                instrument,
-                poscar_dir=STRUCTURE_DIR,
-                form_factor_dir=FORM_FACTOR_DIR,
-            ).refl
+            self._last_dynamic_z = None
+            self._last_dynamic_rho_e = None
+            self._last_kinematic_state = (realizations, calculation)
+            self._cached_kinematic_density = None
+            if len(realizations) == 1:
+                scattering = calc_kinematic(
+                    self.q,
+                    self.definition.wavelength,
+                    realizations[0][1],
+                    control,
+                    instrument,
+                    poscar_dir=STRUCTURE_DIR,
+                    form_factor_dir=FORM_FACTOR_DIR,
+                    absorption=True,
+                ).refl
+            else:
+                amplitudes = [
+                    weight
+                    * calc_kinematic(
+                        self.q,
+                        self.definition.wavelength,
+                        layers,
+                        control,
+                        instrument,
+                        poscar_dir=STRUCTURE_DIR,
+                        form_factor_dir=FORM_FACTOR_DIR,
+                        absorption=True,
+                    ).amplitude
+                    for weight, layers in realizations
+                ]
+                scattering = np.abs(sum(amplitudes)) ** 2  # type: ignore[arg-type]
+
+        substrate_roughness = float(calculation.get("substrate_roughness", 0.0))
+        if substrate_roughness > 0.0:
+            scattering = scattering * np.exp(-((self.q * substrate_roughness) ** 2))
         broadened = gauss_conv(self.q, scattering, float(calculation["resolution"]))
         return (
             float(calculation["intensity_scale"]) * broadened
