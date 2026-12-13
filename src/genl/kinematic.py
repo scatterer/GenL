@@ -31,6 +31,7 @@ class Layer:
     bottom_strain_end: float = 0.0
     top_strain_amplitude: float = 0.0
     top_strain_end: float = 0.0
+    debye_waller: float | dict[str, float] | None = None
     pre_calc_f: dict[str, Any] | None = field(default=None, repr=False)
 
 
@@ -38,6 +39,48 @@ class Layer:
 class Control:
     pol: int = 0
     model: str = "kinematic"
+    temperature: float = 293.0
+    debye_waller_table: str = "full"
+
+
+def debye_override_key(
+    override: float | dict[str, float] | None,
+) -> float | tuple[tuple[str, float], ...] | None:
+    """Return a hashable cache key for a layer-level Debye-Waller override."""
+
+    if override is None:
+        return None
+    if isinstance(override, dict):
+        return tuple(sorted((str(k), float(v)) for k, v in override.items()))
+    return float(override)
+
+
+def resolve_layer_debye_waller(
+    layer: Layer,
+    element: str,
+    atomic_number: int,
+    temperature: float = 293.0,
+    debye_waller_table: str = "full",
+) -> float:
+    """Resolve isotropic Debye-Waller B factor [A^2] for one element in a layer."""
+
+    override = getattr(layer, "debye_waller", None)
+    if isinstance(override, dict):
+        if element in override:
+            b_val = float(override[element])
+            if b_val < 0.0:
+                raise ValueError(f"Debye-Waller B factor for {element} must be non-negative")
+            return b_val
+    elif override is not None:
+        b_val = float(override)
+        if b_val < 0.0:
+            raise ValueError("Layer Debye-Waller B factor must be non-negative")
+        return b_val
+    return debye_waller_prefactor(
+        atomic_number,
+        temperature=float(temperature),
+        table=str(debye_waller_table),
+    )
 
 
 @dataclass
@@ -93,6 +136,9 @@ def calc_kinematic(
             pre_calc,
             layer_index == 0 or absorption,
             form_factor_dir,
+            layer=layer,
+            temperature=control.temperature,
+            debye_waller_table=control.debye_waller_table,
         )
         n_cells = matlab_round(layer.n)
         if absorption:
@@ -265,6 +311,10 @@ def _atom_form_factors(
     pre_calc: dict[str, Any],
     calculate_f0_sum: bool,
     form_factor_dir: str | Path | None,
+    *,
+    layer: Layer | None = None,
+    temperature: float = 293.0,
+    debye_waller_table: str = "full",
 ) -> tuple[np.ndarray, np.ndarray, complex]:
     f_by_atom = np.zeros((len(q), len(atom_z)), dtype=complex)
     substrate_f = np.zeros_like(q, dtype=complex)
@@ -274,14 +324,28 @@ def _atom_form_factors(
     atom_cursor = 0
     for element, count in zip(structure.types, structure.type_counts):
         atomic_number = ELEMENT_SYMBOLS.index(element) + 1
-        element_cache = pre_calc["elements"].get(element)
+        if layer is not None:
+            b_factor = resolve_layer_debye_waller(
+                layer,
+                element,
+                atomic_number,
+                temperature=temperature,
+                debye_waller_table=debye_waller_table,
+            )
+        else:
+            b_factor = debye_waller_prefactor(
+                atomic_number,
+                temperature=temperature,
+                table=debye_waller_table,
+            )
+        cache_key = (element, round(float(b_factor), 12), float(wavelength))
+        element_cache = pre_calc["elements"].get(cache_key)
         if element_cache is None:
             f_q, _, _ = form_factors(
                 q,
                 read_form_factor_coefficients(atomic_number, wavelength, form_factor_dir),
                 1.0,
             )
-            b_factor = debye_waller_prefactor(atomic_number)
             f_q = np.where(q == 0.0, 0.0 + 0.0j, f_q * np.exp(-b_factor * (q / (4.0 * np.pi)) ** 2) / safe_q)
             f0, _, _ = form_factors(
                 0.0,
@@ -289,7 +353,7 @@ def _atom_form_factors(
                 1.0,
             )
             element_cache = {"f": f_q, "f0": f0[0]}
-            pre_calc["elements"][element] = element_cache
+            pre_calc["elements"][cache_key] = element_cache
 
         for _ in range(int(count)):
             f_by_atom[:, atom_cursor] = element_cache["f"]

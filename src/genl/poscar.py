@@ -49,18 +49,31 @@ def _parse_scale(scale_line: str, raw_lattice: np.ndarray) -> tuple[np.ndarray, 
     return lattice, component_scale
 
 
+def read_structure(
+    filename: str | Path,
+    structure_dir: str | Path | None = None,
+) -> PoscarStructure:
+    """Read a VASP POSCAR or CIF crystal structure into GenL's structure model."""
+
+    return read_poscar(filename, structure_dir)
+
+
 def read_poscar(filename: str | Path, poscar_dir: str | Path | None = None) -> PoscarStructure:
-    """Read a VASP POSCAR into GenL's fractional-coordinate structure model.
+    """Read a VASP POSCAR (or ``.cif``) into GenL's fractional-coordinate structure model.
 
     Supports Direct/Cartesian coordinates, optional Selective dynamics, one
     universal scale factor (including negative target-volume form), and VASP's
-    three Cartesian-component scale factors. Species names are required because
-    GenL has no POTCAR from which to infer omitted names.
+    three Cartesian-component scale factors, as well as ``.cif`` files via
+    :func:`genl.cif.read_cif`.
     """
 
     path = Path(filename)
     if poscar_dir is not None and not path.is_absolute():
         path = Path(poscar_dir) / path
+    if path.suffix.lower() == ".cif":
+        from .cif import read_cif
+
+        return read_cif(path)
 
     lines = path.read_text(encoding="utf-8").splitlines()
     if len(lines) < 8:

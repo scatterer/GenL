@@ -17,7 +17,7 @@ from .dynamic import (
     roughness_distribution,
 )
 from .kinematic import Control, Instrument, Layer, calc_kinematic
-from .paths import FORM_FACTOR_DIR, STRUCTURE_DIR
+from .paths import FORM_FACTOR_DIR, STRUCTURE_DIR, USER_STRUCTURE_DIR
 
 STACK_FORMAT = "GenL sample stack"
 STACK_VERSION = 1
@@ -57,6 +57,8 @@ _CALCULATION_DEFAULTS = {
     "density_slices": 100,
     "density_max_q0": 30.0,
     "substrate_roughness": 0.0,
+    "temperature": 293.0,
+    "debye_waller_table": "full",
 }
 
 
@@ -292,10 +294,24 @@ class StackDefinition:
 
         sigma = 0.0 if clear_roughness else float(value("sigma"))
         roughness = False if clear_roughness else (bool(value("roughness")) or sigma > 0.0)
+        raw_debye = spec.get("debye_waller")
+        debye_waller: float | dict[str, float] | None
+        if raw_debye is None:
+            debye_waller = None
+        elif isinstance(raw_debye, Mapping):
+            debye_waller = {str(k): float(v) for k, v in raw_debye.items()}
+        else:
+            debye_waller = float(raw_debye)
+        filename = str(spec["filename"])
+        candidate = Path(filename)
+        if not candidate.is_absolute() and not (STRUCTURE_DIR / candidate).is_file():
+            user_candidate = USER_STRUCTURE_DIR / candidate
+            if user_candidate.is_file():
+                filename = str(user_candidate.resolve())
         return Layer(
             direction=int(spec["direction"]),
             n=float(value("unit_cells")),
-            filename=str(spec["filename"]),
+            filename=filename,
             dinterface=float(value("dinterface")),
             scale=float(value("scale")),
             area_scale=float(value("area_scale")),
@@ -305,6 +321,7 @@ class StackDefinition:
             bottom_strain_end=float(value("bottom_strain_end")),
             top_strain_amplitude=float(value("top_strain_amplitude")),
             top_strain_end=float(value("top_strain_end")),
+            debye_waller=debye_waller,
         )
 
     def _validate(self) -> None:
@@ -344,12 +361,26 @@ class StackDefinition:
                 raise ValueError(f"Layer '{name}' has invalid direction or unit-cell count")
             poscar = Path(str(spec["filename"]))
             if not poscar.is_absolute():
-                poscar = STRUCTURE_DIR / poscar
+                bundled_candidate = STRUCTURE_DIR / poscar
+                user_candidate = USER_STRUCTURE_DIR / poscar
+                poscar = bundled_candidate if bundled_candidate.is_file() else user_candidate
             if not poscar.is_file():
                 raise ValueError(f"Layer '{name}' structure file not found: {poscar}")
+        calculation_cfg = self.document.get("calculation", {})
+        if isinstance(calculation_cfg, Mapping):
+            temp_val = float(calculation_cfg.get("temperature", 293.0))
+            if temp_val < 0.0:
+                raise ValueError("Calculation temperature must be non-negative")
+            table_val = str(calculation_cfg.get("debye_waller_table", "full")).strip().lower()
+            if table_val not in {"full", "matlab"}:
+                raise ValueError("Calculation debye_waller_table must be 'full' or 'matlab'")
         valid_targets = {
             *(f"{name}.{field}" for name in self._layer_specs() for field in _LAYER_TARGETS),
-            *(f"calculation.{field}" for field in _CALCULATION_DEFAULTS),
+            *(
+                f"calculation.{field}"
+                for field in _CALCULATION_DEFAULTS
+                if field != "debye_waller_table"
+            ),
         }
         for parameter in self._fit_parameters():
             target = str(parameter.get("target", ""))
@@ -374,6 +405,7 @@ class StackModel:
         twotheta: np.ndarray,
         observed: np.ndarray | None = None,
         model: str | None = None,
+        workspace: DynamicWorkspace | None = None,
     ) -> None:
         self.definition = definition
         self.twotheta = np.asarray(twotheta, dtype=float)
@@ -384,7 +416,7 @@ class StackModel:
         if self.observed is not None and self.observed.shape != self.twotheta.shape:
             raise ValueError("Observed data must match the 2theta array")
         self.q = 4.0 * np.pi / definition.wavelength * np.sin(np.deg2rad(self.twotheta / 2.0))
-        self.workspace = DynamicWorkspace()
+        self.workspace = workspace if workspace is not None else DynamicWorkspace()
         self.last_dynamic_result: DynamicResult | None = None
         self._last_dynamic_z: np.ndarray | None = None
         self._last_dynamic_rho_e: np.ndarray | None = None
@@ -401,6 +433,8 @@ class StackModel:
         vacuum = float(calculation["vacuum_thickness"])
         slices = int(calculation["density_slices"])
         max_q0 = float(calculation["density_max_q0"])
+        temperature = float(calculation.get("temperature", 293.0))
+        debye_table = str(calculation.get("debye_waller_table", "full"))
         if len(realizations) == 1:
             z, rho_e, _diag = build_dynamic_density_profile(
                 self.definition.wavelength,
@@ -412,6 +446,8 @@ class StackModel:
                 max_q0=max_q0,
                 workspace=self.workspace,
                 q_data_max=q_max,
+                temperature=temperature,
+                debye_waller_table=debye_table,
             )
             self._cached_kinematic_density = (z, rho_e)
             return self._cached_kinematic_density
@@ -429,6 +465,8 @@ class StackModel:
                     max_q0=max_q0,
                     workspace=self.workspace,
                     q_data_max=q_max,
+                    temperature=temperature,
+                    debye_waller_table=debye_table,
                 )[:2],
             )
             for weight, layers in realizations
@@ -464,7 +502,14 @@ class StackModel:
         calculation = self.definition.calculation(parameters)
         pol = int(calculation["polarization"])
         theta_m = float(calculation["theta_m"])
-        control = Control(pol=pol, model=self.model)
+        temperature = float(calculation.get("temperature", 293.0))
+        debye_table = str(calculation.get("debye_waller_table", "full"))
+        control = Control(
+            pol=pol,
+            model=self.model,
+            temperature=temperature,
+            debye_waller_table=debye_table,
+        )
         instrument = Instrument(theta_m=theta_m, theta=self.twotheta / 2.0)
 
         if self.model == "dynamic":

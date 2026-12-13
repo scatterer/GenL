@@ -30,8 +30,7 @@ py -m venv .venv
 ```
 
 If the repository is already downloaded, start with the `cd GenL` command.
-Keep the editable installation (`-e`) because GenL reads the shared `data/`
-folder from the repository. On Linux, install your distribution's
+Standard non-editable installations (`pip install ".[fast]"`) bundle `data/` inside the installed wheel via `importlib.resources`, while editable mode (`-e`) keeps live edits synchronized with the checkout. On Linux, install your distribution's
 `python3-tk` package if Python reports that `tkinter` is unavailable.
 
 To launch GenL again later, open a terminal in the repository and run:

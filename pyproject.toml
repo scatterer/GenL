@@ -31,8 +31,23 @@ fast = [
   "numba>=0.60",
 ]
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+packages = ["genl", "genl._data"]
+include-package-data = true
+
+[tool.setuptools.package-dir]
+genl = "src/genl"
+"genl._data" = "data"
+
+[tool.setuptools.package-data]
+"genl._data" = [
+  "assets/*",
+  "examples/*",
+  "form_factors/*",
+  "form_factors/data/*",
+  "stacks/*",
+  "structures/*",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

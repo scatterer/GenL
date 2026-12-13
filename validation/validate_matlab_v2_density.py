@@ -80,7 +80,7 @@ def compare_case(name: str, twotheta: np.ndarray, stack: list[Layer]) -> bool:
         q,
         WAVELENGTH,
         stack,
-        Control(pol=2, model="density"),
+        Control(pol=2, model="density", debye_waller_table="matlab"),
         Instrument(theta_m=2),
         poscar_dir=STRUCTURE_DIR,
         form_factor_dir=FORM_FACTOR_DIR,

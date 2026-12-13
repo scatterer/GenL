@@ -10,8 +10,9 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 from matplotlib.figure import Figure
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
+from .cif import write_cif
 from .crystal import ProjectedStructure, project_structure, write_genl_projection
-from .paths import STRUCTURE_DIR
+from .paths import STRUCTURE_DIR, USER_STRUCTURE_DIR, writable_structure_save_dir
 from .poscar import PoscarStructure, read_poscar
 
 _ELEMENT_COLORS = (
@@ -26,24 +27,36 @@ _ELEMENT_COLORS = (
 
 
 def available_poscar_files(structure_dir: Path = STRUCTURE_DIR) -> tuple[str, ...]:
-    """Return available bundled VASP structure filenames sorted alphabetically."""
+    """Return available bundled VASP and CIF structure filenames sorted alphabetically."""
 
-    if not structure_dir.is_dir():
-        return ()
-    return tuple(sorted(path.name for path in structure_dir.glob("*.vasp")))
+    names: set[str] = set()
+    search_dirs = [structure_dir]
+    if structure_dir == STRUCTURE_DIR and USER_STRUCTURE_DIR.is_dir():
+        search_dirs.append(USER_STRUCTURE_DIR)
+    for directory in search_dirs:
+        if not directory.is_dir():
+            continue
+        for pattern in ("*.vasp", "*.cif"):
+            for path in directory.glob(pattern):
+                names.add(path.name)
+    return tuple(sorted(names))
+
+
+available_structure_files = available_poscar_files
 
 
 def resolve_poscar_path(
     filename: str | Path,
     structure_dir: Path = STRUCTURE_DIR,
 ) -> Path:
-    """Resolve a bundled structure name or explicit filesystem path."""
+    """Resolve a bundled, user-library, or explicit crystal structure path."""
 
     path = Path(filename).expanduser()
     if not path.is_absolute():
-        candidate = structure_dir / path
-        if candidate.exists():
-            return candidate.resolve()
+        for directory in (structure_dir, USER_STRUCTURE_DIR):
+            candidate = directory / path
+            if candidate.exists():
+                return candidate.resolve()
     return path.resolve()
 
 
@@ -177,7 +190,7 @@ class VaspCrystalDialog(tk.Toplevel):
         on_structures_changed: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
-        self.title("GenL: VASP Viewer & Visual Crystal Builder")
+        self.title("GenL: Crystal Structure Viewer & Builder (VASP / CIF)")
         self.geometry("1160x740")
         self.minsize(920, 600)
         self.on_select_structure = on_select_structure
@@ -189,7 +202,7 @@ class VaspCrystalDialog(tk.Toplevel):
         self.h_var = tk.StringVar(value="0")
         self.k_var = tk.StringVar(value="0")
         self.l_var = tk.StringVar(value="1")
-        self.status_var = tk.StringVar(value="Select a VASP structure to inspect or project.")
+        self.status_var = tk.StringVar(value="Select a VASP or CIF structure to inspect or project.")
 
         self.current_path: Path | None = None
         self.current_structure: PoscarStructure | None = None
@@ -213,7 +226,7 @@ class VaspCrystalDialog(tk.Toplevel):
         )
         self.file_combo.pack(side=tk.LEFT, padx=(6, 6), fill=tk.X, expand=True)
         self.file_combo.bind("<<ComboboxSelected>>", lambda _e: self.load_structure(self.structure_var.get()))
-        ttk.Button(top_bar, text="Browse VASP/POSCAR...", command=self._browse_external_vasp).pack(
+        ttk.Button(top_bar, text="Browse VASP/CIF...", command=self._browse_external_vasp).pack(
             side=tk.LEFT, padx=(0, 6)
         )
         if self.on_select_structure is not None:
@@ -232,9 +245,9 @@ class VaspCrystalDialog(tk.Toplevel):
         self.left_notebook = ttk.Notebook(left_frame)
         self.left_notebook.pack(fill=tk.BOTH, expand=True)
 
-        # Tab 1: Raw VASP file viewer
+        # Tab 1: Raw structure file viewer
         vasp_tab = ttk.Frame(self.left_notebook, padding=8)
-        self.left_notebook.add(vasp_tab, text="VASP file")
+        self.left_notebook.add(vasp_tab, text="Structure file")
         self.summary_label = ttk.Label(
             vasp_tab,
             text="",
@@ -322,6 +335,11 @@ class VaspCrystalDialog(tk.Toplevel):
             text="Save projected VASP...",
             command=self.save_projected_vasp,
         ).pack(side=tk.LEFT)
+        ttk.Button(
+            action_row,
+            text="Save as CIF...",
+            command=self.save_as_cif,
+        ).pack(side=tk.LEFT, padx=(6, 0))
         if self.on_select_structure is not None:
             ttk.Button(
                 action_row,
@@ -354,9 +372,14 @@ class VaspCrystalDialog(tk.Toplevel):
     def _browse_external_vasp(self) -> None:
         selected = filedialog.askopenfilename(
             parent=self,
-            title="Choose VASP / POSCAR file",
+            title="Choose VASP / POSCAR or CIF file",
             initialdir=str(STRUCTURE_DIR),
-            filetypes=[("VASP / POSCAR", "*.vasp POSCAR* *"), ("All files", "*")],
+            filetypes=[
+                ("Crystal structures", "*.vasp *.poscar POSCAR *.cif"),
+                ("VASP / POSCAR", "*.vasp *.poscar POSCAR*"),
+                ("CIF files", "*.cif"),
+                ("All files", "*"),
+            ],
         )
         if selected:
             self.load_structure(selected)
@@ -367,13 +390,18 @@ class VaspCrystalDialog(tk.Toplevel):
             raw_content = path.read_text(encoding="utf-8")
             structure = read_poscar(path)
         except (OSError, ValueError) as exc:
-            messagebox.showerror("Cannot read VASP file", str(exc), parent=self)
+            messagebox.showerror("Cannot read structure file", str(exc), parent=self)
             return
 
         self.current_path = path
         self.current_structure = structure
         self.last_saved_projection_name = None
-        display_name = path.name if path.parent == STRUCTURE_DIR.resolve() else str(path)
+        parent_resolved = path.parent.resolve()
+        is_library = parent_resolved in {
+            STRUCTURE_DIR.resolve(),
+            USER_STRUCTURE_DIR.resolve(),
+        }
+        display_name = path.name if is_library else str(path)
         self.structure_var.set(display_name)
 
         self.summary_label.configure(text=format_poscar_summary(path, structure))
@@ -592,6 +620,37 @@ class VaspCrystalDialog(tk.Toplevel):
         self.canvas.draw()
         self.toolbar.update()
 
+    def save_as_cif(self, output_path: str | Path | None = None) -> Path | None:
+        if self.current_structure is None:
+            return None
+        if output_path is None:
+            stem = self.current_path.stem if self.current_path is not None else "crystal"
+            selected = filedialog.asksaveasfilename(
+                parent=self,
+                title="Save structure as CIF",
+                initialdir=str(writable_structure_save_dir()),
+                initialfile=f"{stem}.cif",
+                defaultextension=".cif",
+                filetypes=[("CIF crystal structure", "*.cif"), ("All files", "*")],
+            )
+            if not selected:
+                return None
+            target = Path(selected)
+        else:
+            target = Path(output_path)
+
+        title = self.current_path.stem if self.current_path is not None else "GenL"
+        written = write_cif(self.current_structure, target, title=title)
+        bundled = available_poscar_files()
+        self.file_combo.configure(
+            values=bundled,
+            state="readonly" if bundled else "normal",
+        )
+        if self.on_structures_changed is not None:
+            self.on_structures_changed()
+        self.status_var.set(f"Saved CIF structure: {written.name}")
+        return written
+
     def save_projected_vasp(
         self,
         output_path: str | Path | None = None,
@@ -610,7 +669,7 @@ class VaspCrystalDialog(tk.Toplevel):
             selected = filedialog.asksaveasfilename(
                 parent=self,
                 title="Save projected VASP file",
-                initialdir=str(STRUCTURE_DIR),
+                initialdir=str(writable_structure_save_dir()),
                 initialfile=suggested,
                 defaultextension=".vasp",
                 filetypes=[("VASP structure", "*.vasp"), ("All files", "*")],
@@ -629,9 +688,10 @@ class VaspCrystalDialog(tk.Toplevel):
         )
         if self.on_structures_changed is not None:
             self.on_structures_changed()
+        written_parent = written.resolve().parent
         saved_choice = (
             written.name
-            if written.resolve().parent == STRUCTURE_DIR.resolve()
+            if written_parent in {STRUCTURE_DIR.resolve(), USER_STRUCTURE_DIR.resolve()}
             else str(written.resolve())
         )
         self.last_saved_projection_name = saved_choice
@@ -648,9 +708,10 @@ class VaspCrystalDialog(tk.Toplevel):
         if self.last_saved_projection_name is not None:
             self.on_select_structure(self.last_saved_projection_name, 3)
         else:
+            parent_resolved = self.current_path.resolve().parent
             choice = (
                 self.current_path.name
-                if self.current_path.resolve().parent == STRUCTURE_DIR.resolve()
+                if parent_resolved in {STRUCTURE_DIR.resolve(), USER_STRUCTURE_DIR.resolve()}
                 else str(self.current_path.resolve())
             )
             self.on_select_structure(choice, None)

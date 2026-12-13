@@ -32,6 +32,9 @@ class DynamicModel:
         propagation_backend: str = "reflection",
         density_slices: int = 100,
         density_max_q0: float = 30.0,
+        temperature: float = 293.0,
+        debye_waller_table: str = "full",
+        workspace: DynamicWorkspace | None = None,
     ) -> None:
         self.twotheta = twotheta
         self.observed = observed
@@ -49,12 +52,14 @@ class DynamicModel:
         self.propagation_backend = propagation_backend
         self.density_slices = density_slices
         self.density_max_q0 = density_max_q0
+        self.temperature = float(temperature)
+        self.debye_waller_table = str(debye_waller_table).strip().lower()
         self.q = 4.0 * np.pi / self.wavelength * sind(twotheta / 2.0)
         self.poscar_dir = STRUCTURE_DIR
         self.form_factor_dir = FORM_FACTOR_DIR
         self.last_z: np.ndarray | None = None
         self.last_rho_e: np.ndarray | None = None
-        self.workspace = DynamicWorkspace()
+        self.workspace = workspace if workspace is not None else DynamicWorkspace()
 
     def _parse_optional_params(self, params: np.ndarray) -> tuple[float, float, float, float, float, float]:
         offset = 10
@@ -105,7 +110,12 @@ class DynamicModel:
             self.q,
             self.wavelength,
             stack,
-            Control(pol=2, model="density"),
+            Control(
+                pol=2,
+                model="density",
+                temperature=self.temperature,
+                debye_waller_table=self.debye_waller_table,
+            ),
             Instrument(theta_m=2.0),
             poscar_dir=self.poscar_dir,
             form_factor_dir=self.form_factor_dir,

@@ -10,7 +10,15 @@ import numpy as np
 
 from .debye import debye_waller_prefactor
 from .form_factors import ELEMENT_SYMBOLS, read_form_factor_coefficients
-from .kinematic import Control, Instrument, Layer, generate_strain, matlab_round
+from .kinematic import (
+    Control,
+    Instrument,
+    Layer,
+    debye_override_key,
+    generate_strain,
+    matlab_round,
+    resolve_layer_debye_waller,
+)
 from .poscar import PoscarStructure, read_poscar
 
 R0_ANGSTROM = 2.814042735053330e-5
@@ -118,6 +126,8 @@ def _build_density_components(
     density_internal_dq: float = 0.01,
     density_auto_vacuum: bool = True,
     q: np.ndarray | None = None,
+    temperature: float = 293.0,
+    debye_waller_table: str = "full",
 ) -> tuple[np.ndarray, np.ndarray, _SubstrateState, dict[str, float | str | bool]]:
     if len(stack) < 1:
         raise ValueError("dynamic density calculation expects at least one layer")
@@ -151,6 +161,8 @@ def _build_density_components(
             density_qstop=max_q0,
             density_tail_tol=density_tail_tol,
             density_internal_dq=density_internal_dq,
+            temperature=temperature,
+            debye_waller_table=debye_waller_table,
         )
         for layer in stack
     ]
@@ -200,6 +212,8 @@ def _build_density_components(
         max_q0,
         density_tail_tol,
         density_internal_dq,
+        temperature=temperature,
+        debye_waller_table=debye_waller_table,
     )
     if (
         workspace is not None
@@ -304,6 +318,7 @@ def _roughness_realizations(
                 bottom_strain_end=src.bottom_strain_end,
                 top_strain_amplitude=src.top_strain_amplitude,
                 top_strain_end=src.top_strain_end,
+                debye_waller=src.debye_waller,
                 pre_calc_f=src.pre_calc_f,
             )
         realizations.append((weight, modified))
@@ -324,6 +339,8 @@ def build_dynamic_density_profile(
     density_internal_dq: float = 0.01,
     density_auto_vacuum: bool = True,
     q_data_max: float = 0.0,
+    temperature: float = 293.0,
+    debye_waller_table: str = "full",
 ) -> tuple[np.ndarray, np.ndarray, dict[str, float | str | bool]]:
     """Build the smooth analytic electron density profile ``(z, rho_e)`` for a stack."""
 
@@ -344,6 +361,8 @@ def build_dynamic_density_profile(
             density_internal_dq=density_internal_dq,
             density_auto_vacuum=density_auto_vacuum,
             q=q_ref,
+            temperature=temperature,
+            debye_waller_table=debye_waller_table,
         )
         return z, rho_e, diagnostics
 
@@ -362,6 +381,8 @@ def build_dynamic_density_profile(
             density_internal_dq=density_internal_dq,
             density_auto_vacuum=density_auto_vacuum,
             q=q_ref,
+            temperature=temperature,
+            debye_waller_table=debye_waller_table,
         )
         profiles.append((weight, z_i, rho_i, diag_i))
 
@@ -470,6 +491,8 @@ def _calc_dynamic_density_single(
         density_internal_dq=density_internal_dq,
         density_auto_vacuum=density_auto_vacuum,
         q=q,
+        temperature=control.temperature,
+        debye_waller_table=control.debye_waller_table,
     )
 
     dz = substrate_state.dz
@@ -1737,12 +1760,15 @@ def _prepare_layer(
     density_qstop: float = 30.0,
     density_tail_tol: float = 1e-10,
     density_internal_dq: float = 0.01,
+    temperature: float = 293.0,
+    debye_waller_table: str = "full",
 ) -> dict[str, np.ndarray | float | PoscarStructure]:
     poscar_path = Path(layer.filename)
     if poscar_dir is not None and not poscar_path.is_absolute():
         poscar_path = Path(poscar_dir) / poscar_path
     poscar_path = poscar_path.resolve()
     form_factor_path = None if form_factor_dir is None else str(Path(form_factor_dir).resolve())
+    override_key = debye_override_key(getattr(layer, "debye_waller", None))
     material_key = (
         str(poscar_path),
         float(wavelength),
@@ -1750,6 +1776,9 @@ def _prepare_layer(
         float(density_qstop),
         float(density_tail_tol),
         float(density_internal_dq),
+        float(temperature),
+        str(debye_waller_table),
+        override_key,
         form_factor_path,
     )
     material = None if workspace is None else workspace.materials.get(material_key)
@@ -1758,6 +1787,13 @@ def _prepare_layer(
         kernels: list[_AtomicDensityKernel] = []
         for element, count in zip(structure.types, structure.type_counts):
             atomic_number = ELEMENT_SYMBOLS.index(element) + 1
+            b_factor = resolve_layer_debye_waller(
+                layer,
+                element,
+                atomic_number,
+                temperature=temperature,
+                debye_waller_table=debye_waller_table,
+            )
             kernel_key = (
                 atomic_number,
                 float(wavelength),
@@ -1765,6 +1801,7 @@ def _prepare_layer(
                 float(density_qstop),
                 float(density_tail_tol),
                 float(density_internal_dq),
+                round(float(b_factor), 12),
                 form_factor_path,
             )
             kernel = (
@@ -1782,7 +1819,7 @@ def _prepare_layer(
                     float(coefficients.c[0]),
                     float(coefficients.f_1[0]),
                     float(coefficients.f_2[0]),
-                    debye_waller_prefactor(atomic_number),
+                    float(b_factor),
                     density_qpass,
                     density_qstop,
                     density_tail_tol,
@@ -1820,6 +1857,9 @@ def _substrate_cache_key(
     max_q0: float,
     density_tail_tol: float,
     density_internal_dq: float,
+    *,
+    temperature: float = 293.0,
+    debye_waller_table: str = "full",
 ) -> tuple[object, ...]:
     return (
         q.shape,
@@ -1830,6 +1870,9 @@ def _substrate_cache_key(
         float(layer.n),
         float(layer.scale),
         float(layer.area_scale),
+        debye_override_key(getattr(layer, "debye_waller", None)),
+        float(temperature),
+        str(debye_waller_table),
         None if poscar_dir is None else str(Path(poscar_dir).resolve()),
         None if form_factor_dir is None else str(Path(form_factor_dir).resolve()),
         float(vacuum_thick),

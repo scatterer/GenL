@@ -345,3 +345,69 @@ class GuiAndBugRegressionTests(unittest.TestCase):
             self.assertAlmostEqual(float(fe_row["sigma_fit"].get()), 1.0)
         finally:
             root.destroy()
+
+    def test_draggable_range_indicators_and_live_preview(self):
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = FitApp(root)
+            app.root.update()
+            app.live_preview_var.set(True)
+            app.simulate_pattern()
+            first_update = app.last_update
+            self.assertIsNotNone(first_update)
+
+            indicator = next(
+                ind for ind in app.range_indicators if ind.start_var is app.film_n_start_var
+            )
+            lower = float(indicator.min_var.get())
+            upper = float(indicator.max_var.get())
+            # Trigger value updates at 25%, right-clamped (> width), and wheel nudge.
+            width = max(indicator.canvas.winfo_width(), 96)
+            mid_val = app._value_from_indicator_x(indicator, 0.5 * width)
+            self.assertIsNotNone(mid_val)
+            self.assertGreater(mid_val, lower)
+            self.assertLess(mid_val, upper)
+
+            app._set_indicator_value(indicator, upper + 50.0, trigger_live=False)
+            self.assertAlmostEqual(float(indicator.start_var.get()), upper, places=5)
+
+            app._set_indicator_value(indicator, lower + 0.35 * (upper - lower), trigger_live=True, immediate=True)
+            app.root.update()
+            self.assertIsNotNone(app.last_update)
+            self.assertIsNot(app.last_update, first_update)
+            self.assertFalse(np.allclose(app.last_update.predicted, first_update.predicted))
+
+            # Blocked while running a fit.
+            frozen_val = indicator.start_var.get()
+            app.running = True
+            app._set_indicator_value(indicator, lower, trigger_live=False)
+            self.assertEqual(indicator.start_var.get(), frozen_val)
+            app.running = False
+        finally:
+            root.destroy()
+
+    def test_gui_temperature_and_debye_table_round_trip(self):
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = FitApp(root)
+            app.temperature_var.set("120.0")
+            app.debye_table_var.set("matlab")
+            cfg = app._build_run_config()
+            self.assertAlmostEqual(float(cfg["temperature"]), 120.0)
+            self.assertEqual(cfg["debye_waller_table"], "matlab")
+
+            doc = app._project_document()
+            app.temperature_var.set("293.0")
+            app.debye_table_var.set("full")
+            app._apply_project_setup(doc["setup"], doc["display"])
+            self.assertAlmostEqual(float(app.temperature_var.get()), 120.0)
+            self.assertEqual(app.debye_table_var.get(), "matlab")
+
+            app.stack_enabled_var.set(True)
+            stack_doc = app._stack_document_from_controls()
+            self.assertAlmostEqual(float(stack_doc["calculation"]["temperature"]), 120.0)
+            self.assertEqual(stack_doc["calculation"]["debye_waller_table"], "matlab")
+        finally:
+            root.destroy()

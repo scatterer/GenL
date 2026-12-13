@@ -15,10 +15,17 @@ from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 
-from .paths import EXAMPLE_DATA_DIR, FORM_FACTOR_DIR, REPOSITORY_ROOT, STACK_DIR, STRUCTURE_DIR
+from .paths import (
+    EXAMPLE_DATA_DIR,
+    FORM_FACTOR_DIR,
+    LOGO_PATH as GENL_LOGO_PATH,
+    REPOSITORY_ROOT,
+    STACK_DIR,
+    STRUCTURE_DIR,
+    USER_DATA_DIR,
+)
 
 ROOT = REPOSITORY_ROOT
-GENL_LOGO_PATH = ROOT / "data" / "assets" / "GenL_Logo.png"
 CU_K_ALPHA_WAVELENGTH = 1.5406
 STRAIN_KEYS = ("bottom_amplitude", "bottom_extent", "top_amplitude", "top_extent")
 STACK_STRAIN_FIELDS = (
@@ -90,7 +97,7 @@ TOOLTIPS = {
     "substrate_d_spacing": (
         "Substrate diffracting-plane spacing used to determine the peak position."
     ),
-    "structure_file": "VASP structure file defining the unit cell and atomic positions.",
+    "structure_file": "VASP POSCAR or CIF crystal structure file defining the unit cell and atomic positions.",
     "layer_direction": (
         "POSCAR lattice-vector direction used as the surface-normal propagation direction: 1, 2, or 3."
     ),
@@ -142,7 +149,7 @@ TOOLTIPS = {
     "repetitions": "Number of times the repeated layer sequence is propagated.",
     "capping_layer": "Add one non-repeated layer after the repeated sequence.",
     "layer_structure": (
-        "VASP structure file defining this substrate, repeated layer, or capping layer."
+        "VASP POSCAR or CIF structure file defining this substrate, repeated layer, or capping layer."
     ),
     "unit_cells": "Number of unit cells of this material included in each repetition.",
     "points_per_unit": (
@@ -154,10 +161,37 @@ TOOLTIPS = {
     "stack_substrate_roughness": (
         "Gaussian interfacial/substrate roughness width in angstroms applied to the superlattice."
     ),
+    "temperature": (
+        "Sample temperature in kelvin used to scale the Debye-Waller thermal displacement factors."
+    ),
+    "debye_waller_table": (
+        "Atomic Debye-Waller B-factor table: 'full' (Z=1..92, temperature-dependent) "
+        "or 'matlab' (legacy 20-element room-temperature table)."
+    ),
+    "live_preview": (
+        "Automatically re-simulate diffraction and density curves while dragging range sliders."
+    ),
 }
 
-cache_dir = ROOT / ".matplotlib-cache"
-cache_dir.mkdir(exist_ok=True)
+def _writable_dir_or_fallback(preferred: Path, fallback: Path) -> Path:
+    try:
+        preferred.mkdir(parents=True, exist_ok=True)
+        return preferred
+    except OSError:
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+def _default_dialog_dir() -> Path:
+    if ROOT.is_dir() and os.access(ROOT, os.W_OK):
+        return ROOT
+    return Path.cwd()
+
+
+cache_dir = _writable_dir_or_fallback(
+    ROOT / ".matplotlib-cache",
+    USER_DATA_DIR / "matplotlib-cache",
+)
 (cache_dir / "xdg").mkdir(exist_ok=True)
 os.environ.setdefault("MPLCONFIGDIR", str(cache_dir))
 os.environ.setdefault("XDG_CACHE_HOME", str(cache_dir / "xdg"))
@@ -1381,6 +1415,8 @@ class FitApp:
         self.last_update: FitUpdate | None = None
         self.active_fit_config: dict[str, object] | None = None
         self.preview_after_id: str | None = None
+        self._live_sim_after_id: str | None = None
+        self._preview_workspace = DynamicWorkspace()
         self.preview_data_path: Path | None = None
         self.superlattice_data_preview = False
         self.updating_twotheta_window = False
@@ -1390,6 +1426,9 @@ class FitApp:
         self.model_var = tk.StringVar(value="Dynamic")
         self.data_path_var = tk.StringVar(value=str(default_data_path(SAMPLES["Fe 10 nm"])))
         self.wavelength_var = tk.StringVar(value=f"{CU_K_ALPHA_WAVELENGTH:.5g}")
+        self.temperature_var = tk.StringVar(value="293.0")
+        self.debye_table_var = tk.StringVar(value="full")
+        self.live_preview_var = tk.BooleanVar(value=True)
         self.axis_var = tk.StringVar(value="2\u03b8")
         self.axis_mode = "twotheta"
         self.min_label_var = tk.StringVar(value="2\u03b8 min (deg)")
@@ -1607,6 +1646,7 @@ class FitApp:
         self.root.after(0, self._draw_experimental_preview)
         self.root.after(150, self._process_queue)
         self.root.after(200, self._show_launch_dialog)
+        self.root.bind("<Destroy>", self._on_root_destroy, add="+")
 
     def _configure_styles(self) -> None:
         style = ttk.Style(self.root)
@@ -1894,13 +1934,22 @@ class FitApp:
             row=5, column=2, columnspan=2, sticky="ew", padx=(4, 0), pady=2
         )
 
+        add_tooltip(
+            ttk.Checkbutton(
+                run_frame,
+                text="Live slider preview",
+                variable=self.live_preview_var,
+            ),
+            "live_preview",
+        ).grid(row=6, column=0, columnspan=4, sticky="w", pady=(2, 0))
+
         self.status_label = ttk.Label(
             run_frame,
             textvariable=self.status_var,
             wraplength=390,
             style="Status.TLabel",
         )
-        self.status_label.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(4, 2))
+        self.status_label.grid(row=7, column=0, columnspan=4, sticky="ew", pady=(4, 2))
         for column in (1, 3):
             run_frame.columnconfigure(column, weight=1)
 
@@ -2240,6 +2289,27 @@ class FitApp:
             ttk.Entry(self.dynamic_fit_frame, textvariable=min_var, width=7).grid(row=row, column=3, sticky="ew")
             ttk.Entry(self.dynamic_fit_frame, textvariable=max_var, width=7).grid(row=row, column=4, sticky="ew")
             self._add_range_indicator(self.dynamic_fit_frame, row, label, start_var, min_var, max_var, fit_var, fit_enabled_var)
+        add_tooltip(
+            ttk.Label(self.dynamic_fit_frame, text="Temperature (K)"), "temperature"
+        ).grid(row=8, column=0, sticky="w", pady=(4, 0))
+        add_tooltip(
+            ttk.Entry(self.dynamic_fit_frame, textvariable=self.temperature_var, width=10),
+            "temperature",
+        ).grid(row=8, column=2, sticky="ew", pady=(4, 0))
+        add_tooltip(
+            ttk.Label(self.dynamic_fit_frame, text="Debye-Waller table"),
+            "debye_waller_table",
+        ).grid(row=9, column=0, sticky="w", pady=(2, 0))
+        add_tooltip(
+            ttk.Combobox(
+                self.dynamic_fit_frame,
+                textvariable=self.debye_table_var,
+                values=("full", "matlab"),
+                state="readonly",
+                width=10,
+            ),
+            "debye_waller_table",
+        ).grid(row=9, column=2, sticky="ew", pady=(2, 0))
         self.dynamic_fit_frame.columnconfigure(2, weight=1)
         self.dynamic_fit_frame.columnconfigure(3, weight=1)
         self.dynamic_fit_frame.columnconfigure(4, weight=1)
@@ -2779,6 +2849,28 @@ class FitApp:
             add_tooltip(label_widget, tooltip_key)
             add_tooltip(entry, tooltip_key)
             self.stack_dynamic_calculation_widgets.extend((label_widget, entry))
+        add_tooltip(
+            ttk.Label(stack_calculation_panel, text="Temperature (K)"),
+            "temperature",
+        ).grid(row=9, column=0, sticky="w", pady=2)
+        add_tooltip(
+            ttk.Entry(stack_calculation_panel, textvariable=self.temperature_var, width=9),
+            "temperature",
+        ).grid(row=9, column=2, sticky="ew", padx=(4, 0), pady=2)
+        add_tooltip(
+            ttk.Label(stack_calculation_panel, text="Debye-Waller table"),
+            "debye_waller_table",
+        ).grid(row=10, column=0, sticky="w", pady=2)
+        add_tooltip(
+            ttk.Combobox(
+                stack_calculation_panel,
+                textvariable=self.debye_table_var,
+                values=("full", "matlab"),
+                state="readonly",
+                width=9,
+            ),
+            "debye_waller_table",
+        ).grid(row=10, column=2, sticky="ew", padx=(4, 0), pady=2)
         for column in (2, 3, 4, 5):
             stack_calculation_panel.columnconfigure(column, weight=1)
 
@@ -2976,6 +3068,7 @@ class FitApp:
         canvas.grid(row=row, column=column, sticky="ew", padx=(4, 0))
         indicator = RangeIndicator(name, canvas, start_var, min_var, max_var, fit_var, fit_enabled_var)
         self.range_indicators.append(indicator)
+        drag_state = {"moved": False}
 
         def redraw(*_args: object) -> None:
             self._draw_range_indicator(indicator)
@@ -2985,6 +3078,55 @@ class FitApp:
             if variable is None:
                 continue
             trace_ids.append((variable, variable.trace_add("write", redraw)))
+
+        def on_enter(_event: tk.Event) -> None:
+            if not self.running and canvas.winfo_exists():
+                canvas.configure(cursor="sb_h_double_arrow")
+
+        def on_leave(_event: tk.Event) -> None:
+            if canvas.winfo_exists():
+                canvas.configure(cursor="")
+
+        def on_press(event: tk.Event) -> None:
+            if self.running:
+                return
+            drag_state["moved"] = False
+            value = self._value_from_indicator_x(indicator, float(event.x))
+            if value is not None:
+                self._set_indicator_value(indicator, value, trigger_live=True, immediate=False)
+
+        def on_drag(event: tk.Event) -> None:
+            if self.running:
+                return
+            drag_state["moved"] = True
+            value = self._value_from_indicator_x(indicator, float(event.x))
+            if value is not None:
+                self._set_indicator_value(indicator, value, trigger_live=True, immediate=False)
+
+        def on_release(event: tk.Event) -> None:
+            if self.running:
+                return
+            value = self._value_from_indicator_x(indicator, float(event.x))
+            if value is not None:
+                self._set_indicator_value(indicator, value, trigger_live=True, immediate=True)
+            drag_state["moved"] = False
+
+        def on_wheel(event: tk.Event) -> None:
+            if self.running:
+                return
+            lower = self._parse_float_var(indicator.min_var)
+            upper = self._parse_float_var(indicator.max_var)
+            current = self._parse_float_var(indicator.start_var)
+            if lower is None or upper is None or upper <= lower:
+                return
+            if current is None:
+                current = 0.5 * (lower + upper)
+            delta_units = 1 if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0 else -1
+            fine = bool(getattr(event, "state", 0) & 0x0001)
+            fraction = 0.002 if fine else 0.01
+            step = delta_units * fraction * (upper - lower)
+            new_value = min(max(current + step, lower), upper)
+            self._set_indicator_value(indicator, new_value, trigger_live=True, immediate=False)
 
         def cleanup(_event: tk.Event | None = None) -> None:
             for variable, trace_id in trace_ids:
@@ -2996,8 +3138,72 @@ class FitApp:
                 self.range_indicators.remove(indicator)
 
         canvas.bind("<Configure>", lambda _event: self._draw_range_indicator(indicator))
+        canvas.bind("<Enter>", on_enter)
+        canvas.bind("<Leave>", on_leave)
+        canvas.bind("<ButtonPress-1>", on_press)
+        canvas.bind("<B1-Motion>", on_drag)
+        canvas.bind("<ButtonRelease-1>", on_release)
+        canvas.bind("<MouseWheel>", on_wheel)
+        canvas.bind("<Button-4>", on_wheel)
+        canvas.bind("<Button-5>", on_wheel)
         canvas.bind("<Destroy>", cleanup, add="+")
         self._draw_range_indicator(indicator)
+
+    def _value_from_indicator_x(self, indicator: RangeIndicator, x_px: float) -> float | None:
+        lower = self._parse_float_var(indicator.min_var)
+        upper = self._parse_float_var(indicator.max_var)
+        if lower is None or upper is None or upper <= lower:
+            return None
+        width = max(indicator.canvas.winfo_width(), 96)
+        pad = 8.0
+        span = max(width - 2.0 * pad, 1.0)
+        ratio = min(max((float(x_px) - pad) / span, 0.0), 1.0)
+        return lower + ratio * (upper - lower)
+
+    def _set_indicator_value(
+        self,
+        indicator: RangeIndicator,
+        value: float,
+        *,
+        trigger_live: bool = True,
+        immediate: bool = False,
+    ) -> None:
+        if self.running:
+            return
+        lower = self._parse_float_var(indicator.min_var)
+        upper = self._parse_float_var(indicator.max_var)
+        if lower is not None and upper is not None and upper > lower:
+            value = min(max(float(value), lower), upper)
+        indicator.start_var.set(f"{value:.6g}")
+        if trigger_live and self.live_preview_var.get():
+            self._schedule_live_simulation(delay_ms=0 if immediate else 120)
+
+    def _cancel_live_simulation(self) -> None:
+        if self._live_sim_after_id is not None:
+            try:
+                self.root.after_cancel(self._live_sim_after_id)
+            except tk.TclError:
+                pass
+            self._live_sim_after_id = None
+
+    def _schedule_live_simulation(self, delay_ms: int = 120) -> None:
+        self._cancel_live_simulation()
+        if self.running or not self.live_preview_var.get():
+            return
+        try:
+            self._live_sim_after_id = self.root.after(max(0, int(delay_ms)), self._run_live_simulation)
+        except tk.TclError:
+            self._live_sim_after_id = None
+
+    def _run_live_simulation(self) -> None:
+        self._live_sim_after_id = None
+        if self.running or not self.live_preview_var.get():
+            return
+        self.simulate_pattern(silent=True)
+
+    def _on_root_destroy(self, event: tk.Event) -> None:
+        if event.widget is self.root:
+            self._cancel_live_simulation()
 
     def _parse_float_var(self, variable: tk.StringVar) -> float | None:
         try:
@@ -3018,15 +3224,11 @@ class FitApp:
         upper = self._parse_float_var(indicator.max_var)
         value = self._parse_float_var(indicator.start_var)
         fitted_value = self._parse_float_var(indicator.fit_var)
-        if indicator.fit_enabled_var is not None and not indicator.fit_enabled_var.get():
-            canvas.create_text(
-                width // 2,
-                y,
-                text="fixed",
-                fill=UI_COLORS["muted"],
-                font=("TkDefaultFont", 8),
-            )
-            return
+        fit_enabled = (
+            True
+            if indicator.fit_enabled_var is None
+            else bool(indicator.fit_enabled_var.get())
+        )
         if lower is None or upper is None or upper <= lower:
             canvas.create_text(
                 width // 2,
@@ -3049,7 +3251,9 @@ class FitApp:
         if value is not None:
             x = x_for(value)
             ratio = (value - lower) / (upper - lower)
-            if ratio <= 0.02 or ratio >= 0.98:
+            if not fit_enabled:
+                color = UI_COLORS["muted"]
+            elif ratio <= 0.02 or ratio >= 0.98:
                 color = UI_COLORS["error"]
             elif ratio <= 0.05 or ratio >= 0.95:
                 color = UI_COLORS["warning"]
@@ -3628,6 +3832,8 @@ class FitApp:
             background_c=float(self.dynamic_bkg_c_start_var.get()),
             density_slices=int(self.density_slices_var.get()),
             density_max_q0=float(self.density_max_q0_var.get()),
+            temperature=self._parse_temperature(),
+            debye_waller_table=self._parse_debye_table(),
         )
         substrate_rough = float(self.stack_substrate_rough_start_var.get())
         substrate_rough_min = float(self.stack_substrate_rough_min_var.get())
@@ -3757,6 +3963,10 @@ class FitApp:
         ):
             if key in calculation:
                 variable.set(str(calculation[key]))
+        if "temperature" in calculation:
+            self.temperature_var.set(str(calculation["temperature"]))
+        if "debye_waller_table" in calculation:
+            self.debye_table_var.set(str(calculation["debye_waller_table"]).strip().lower())
         step = calculation.get("q_step" if self._axis_is_q() else "twotheta_step")
         if step is not None and float(step) > 0:
             self.stack_points_per_unit_var.set(f"{1.0 / float(step):.8g}")
@@ -4042,7 +4252,7 @@ class FitApp:
         initial_path = resolve_data_path(self.data_path_var.get())
         selected = filedialog.askopenfilename(
             title="Choose experimental data file",
-            initialdir=str(initial_path.parent if initial_path.parent.exists() else ROOT),
+            initialdir=str(initial_path.parent if initial_path.parent.exists() else _default_dialog_dir()),
             filetypes=[
                 ("Text data", "*.txt *.dat *.csv"),
                 ("All files", "*"),
@@ -4084,7 +4294,7 @@ class FitApp:
             data_path = resolve_data_path(self.data_path_var.get())
             selected = filedialog.asksaveasfilename(
                 title="Save GenL setup and results",
-                initialdir=str(data_path.parent if data_path.parent.exists() else ROOT),
+                initialdir=str(data_path.parent if data_path.parent.exists() else _default_dialog_dir()),
                 initialfile=f"{data_path.stem}.genl.json",
                 defaultextension=".json",
                 filetypes=[("GenL project", "*.json")],
@@ -4115,7 +4325,7 @@ class FitApp:
             data_path = resolve_data_path(self.data_path_var.get())
             selected = filedialog.asksaveasfilename(
                 title="Save GenL plots",
-                initialdir=str(data_path.parent if data_path.parent.exists() else ROOT),
+                initialdir=str(data_path.parent if data_path.parent.exists() else _default_dialog_dir()),
                 initialfile=f"{data_path.stem}_genl.png",
                 defaultextension=".png",
                 filetypes=[
@@ -4153,7 +4363,7 @@ class FitApp:
             data_path = resolve_data_path(self.data_path_var.get())
             selected = filedialog.asksaveasfilename(
                 title="Export GenL graph data",
-                initialdir=str(data_path.parent if data_path.parent.exists() else ROOT),
+                initialdir=str(data_path.parent if data_path.parent.exists() else _default_dialog_dir()),
                 initialfile=f"{data_path.stem}_genl_results.csv",
                 defaultextension=".csv",
                 filetypes=[("CSV data", "*.csv"), ("Tab-delimited text", "*.txt")],
@@ -4205,6 +4415,8 @@ class FitApp:
             self.wavelength_var.set(str(setup["wavelength"]))
             self.density_slices_var.set(str(setup.get("density_slices", 50)))
             self.density_max_q0_var.set(str(setup.get("density_max_q0", 30.0)))
+            self.temperature_var.set(str(setup.get("temperature", 293.0)))
+            self.debye_table_var.set(str(setup.get("debye_waller_table", "full")))
             self.seed_var.set(str(setup["seed"]))
             self.maxiter_var.set(str(setup["maxiter"]))
             self.popsize_var.set(str(setup["popsize"]))
@@ -4396,7 +4608,7 @@ class FitApp:
             return
         selected = filedialog.askopenfilename(
             title="Load GenL setup and results",
-            initialdir=str(ROOT),
+            initialdir=str(_default_dialog_dir()),
             filetypes=[("GenL project", "*.json")],
         )
         if not selected:
@@ -4465,6 +4677,18 @@ class FitApp:
         if wavelength <= 0:
             raise ValueError("X-ray wavelength must be positive")
         return wavelength
+
+    def _parse_temperature(self) -> float:
+        temperature = float(self.temperature_var.get())
+        if not np.isfinite(temperature) or temperature < 0.0:
+            raise ValueError("Sample temperature must be finite and non-negative")
+        return temperature
+
+    def _parse_debye_table(self) -> str:
+        table = str(self.debye_table_var.get()).strip().lower()
+        if table not in {"full", "matlab"}:
+            raise ValueError("Debye-Waller table must be 'full' or 'matlab'")
+        return table
 
     def _x_values(self, twotheta: np.ndarray, q: np.ndarray | None, wavelength: float) -> np.ndarray:
         if self._axis_is_q():
@@ -5421,6 +5645,8 @@ class FitApp:
             "wavelength": wavelength,
             "density_slices": density_slices,
             "density_max_q0": density_max_q0,
+            "temperature": self._parse_temperature(),
+            "debye_waller_table": self._parse_debye_table(),
             "twotheta_min": twotheta_min,
             "twotheta_max": twotheta_max,
             "seed": seed,
@@ -5492,7 +5718,10 @@ class FitApp:
         }
 
     def _make_model_and_start(
-        self, config: dict[str, object]
+        self,
+        config: dict[str, object],
+        *,
+        workspace: DynamicWorkspace | None = None,
     ) -> tuple[SampleConfig, KinematicModel | DynamicModel | StackModel, np.ndarray, np.ndarray, dict[str, object], dict[str, object]]:
         sample = SAMPLES[str(config["sample_profile"])]
         kinematic_settings = config["kinematic_settings"]
@@ -5513,6 +5742,7 @@ class FitApp:
                 twotheta,
                 observed,
                 model=str(config["model"]).lower(),
+                workspace=workspace,
             )
             return sample, model, definition.bounds, definition.start, {}, {}
         if config["model"] == "Kinematic":
@@ -5554,6 +5784,9 @@ class FitApp:
                 propagation_backend="reflection",
                 density_slices=int(config["density_slices"]),
                 density_max_q0=float(config["density_max_q0"]),
+                temperature=float(config.get("temperature", 293.0)),
+                debye_waller_table=str(config.get("debye_waller_table", "full")),
+                workspace=workspace,
             )
             bounds_array, start = dynamic_bounds_and_start(
                 sample,
@@ -5630,7 +5863,12 @@ class FitApp:
                 float(config["wavelength"]),
             )
             observed = np.zeros_like(twotheta)
-        model = StackModel(definition, twotheta, model=str(config["model"]).lower())
+        model = StackModel(
+            definition,
+            twotheta,
+            model=str(config["model"]).lower(),
+            workspace=self._preview_workspace,
+        )
         predicted = model.predict(definition.start)
         cost = 0.0
         if show_observed:
@@ -5703,17 +5941,29 @@ class FitApp:
             else f"Superlattice simulation complete: {len(twotheta)} points"
         )
 
-    def simulate_pattern(self) -> None:
+    def simulate_pattern(self, *, silent: bool = False) -> None:
         if self.running:
-            messagebox.showinfo("Fit running", "Stop the fit before simulating a new pattern.")
+            if not silent:
+                messagebox.showinfo("Fit running", "Stop the fit before simulating a new pattern.")
             return
 
+        if self.preview_after_id is not None:
+            try:
+                self.root.after_cancel(self.preview_after_id)
+            except tk.TclError:
+                pass
+            self.preview_after_id = None
+
         try:
-            config = self._build_run_config()
+            config = self._build_run_config(allow_outside_start=silent)
             if config["stack_enabled"]:
                 self._simulate_stack(config)
                 return
-            sample, model, _bounds_array, start, film_settings, substrate_settings = self._make_model_and_start(config)
+            self.preview_data_path = resolve_data_path(str(config["data_path"]))
+            sample, model, _bounds_array, start, film_settings, substrate_settings = self._make_model_and_start(
+                config,
+                workspace=self._preview_workspace,
+            )
             predicted = model.predict(start)
             cost = model.objective(start)
             residual = predicted - model.observed
@@ -5766,11 +6016,18 @@ class FitApp:
             self.summary_text.insert(tk.END, summary)
             self.status_var.set(f"Simulation complete: cost={cost:.5g}")
         except ValueError as exc:
-            messagebox.showerror("Invalid input", str(exc))
+            if silent:
+                self.status_var.set(f"Live preview skipped: {exc}")
+            else:
+                messagebox.showerror("Invalid input", str(exc))
         except Exception as exc:  # noqa: BLE001 - report simulation exceptions to GUI
-            messagebox.showerror("Simulation failed", str(exc))
+            if silent:
+                self.status_var.set(f"Live preview failed: {exc}")
+            else:
+                messagebox.showerror("Simulation failed", str(exc))
 
     def run_fit(self) -> None:
+        self._cancel_live_simulation()
         if self.running:
             messagebox.showinfo("Fit running", "A fit is already running.")
             return
@@ -5800,6 +6057,7 @@ class FitApp:
         checkpoint: FitCheckpoint | None,
         clear_history: bool,
     ) -> None:
+        self._cancel_live_simulation()
         self.running = True
         self.paused = False
         self.active_fit_config = config
