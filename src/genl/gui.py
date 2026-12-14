@@ -1791,11 +1791,14 @@ class FitApp:
         self.root.geometry(f"{screen_width}x{screen_height}+0+0")
         self.root.minsize(1180, 720)
 
-        main_pane = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
-        main_pane.pack(fill=tk.BOTH, expand=True)
+        self.main_pane = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
+        self.main_pane.pack(fill=tk.BOTH, expand=True)
+        main_pane = self.main_pane
 
-        sidebar = ttk.Frame(main_pane, padding=10)
+        self.sidebar = ttk.Frame(main_pane, padding=10)
+        sidebar = self.sidebar
         main_pane.add(sidebar, weight=0)
+        self._sash_initialized = False
 
         brand_frame = ttk.Frame(sidebar, style="Panel.TFrame", padding=(8, 4))
         brand_frame.pack(fill=tk.X, pady=(0, 8))
@@ -2941,11 +2944,11 @@ class FitApp:
         self.summary_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         summary_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
-        plot_frame = ttk.Frame(main_pane, padding=(0, 10, 10, 10))
+        self.plot_frame = ttk.Frame(main_pane, padding=(0, 10, 10, 10))
+        plot_frame = self.plot_frame
         main_pane.add(plot_frame, weight=1)
-        self.root.after(
-            100, lambda: main_pane.sashpos(0, round(main_pane.winfo_width() * 0.4))
-        )
+        main_pane.bind("<Configure>", self._initialize_main_pane_sash, add="+")
+        self.root.after_idle(self._initialize_main_pane_sash)
         self.figure = Figure(figsize=(9.5, 8), constrained_layout=True)
         self.loss_axis = self.figure.add_subplot(311)
         self.fit_axis = self.figure.add_subplot(312)
@@ -2977,6 +2980,19 @@ class FitApp:
         self._sync_model_controls()
         self._sync_optional_controls()
         self._redraw_range_indicators()
+
+    def _initialize_main_pane_sash(self, _event: tk.Event | None = None) -> None:
+        if self._sash_initialized or not self.main_pane.winfo_exists():
+            return
+        pane_width = self.main_pane.winfo_width()
+        if pane_width < 400:
+            return
+        sidebar_req = self.sidebar.winfo_reqwidth()
+        preferred = min(round(pane_width * 0.4), 1050)
+        minimum = min(max(sidebar_req, 540), round(pane_width * 0.5))
+        target = min(max(preferred, minimum), max(300, pane_width - 300))
+        self.main_pane.sashpos(0, int(target))
+        self._sash_initialized = True
 
     def _open_genl_article(self, _event: tk.Event | None = None) -> None:
         webbrowser.open_new(GENL_DOI_URL)

@@ -411,3 +411,19 @@ class GuiAndBugRegressionTests(unittest.TestCase):
             self.assertEqual(stack_doc["calculation"]["debye_waller_table"], "matlab")
         finally:
             root.destroy()
+
+    def test_main_pane_sidebar_visible_on_launch(self):
+        root = tk.Tk()
+        app = FitApp(root)
+        try:
+            def check_and_quit() -> None:
+                root.update_idletasks()
+                self.assertGreaterEqual(app.main_pane.sashpos(0), 500)
+                self.assertGreaterEqual(app.sidebar.winfo_width(), 500)
+                self.assertGreaterEqual(app.plot_frame.winfo_width(), 500)
+                root.quit()
+
+            root.after(250, check_and_quit)
+            root.mainloop()
+        finally:
+            root.destroy()
