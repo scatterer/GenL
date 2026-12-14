@@ -278,6 +278,46 @@ def _least_squares_residual(residual: np.ndarray) -> np.ndarray:
     return np.sign(residual) * np.sqrt(np.abs(residual) / residual.size)
 
 
+def default_fit_calculation_bounds(
+    sample: SampleConfig,
+) -> dict[str, tuple[float, float, float]]:
+    """Return aligned Kinematic/Dynamic starting values and bounds for a sample preset."""
+
+    by_sample: dict[str, dict[str, tuple[float, float, float]]] = {
+        "Fe 10 nm": {
+            "resolution": (0.015, 0.0005, 0.08),
+            "intensity_scale": (3.5e6, 1.0e5, 5.0e7),
+            "bkg_a": (0.0, -5.0, 5.0),
+            "bkg_b": (0.8, 0.0, 10.0),
+            "bkg_c": (0.0, -5.0, 5.0),
+        },
+        "W 10 nm": {
+            "resolution": (0.015, 0.0005, 0.08),
+            "intensity_scale": (1.25e7, 5.0e5, 2.0e8),
+            "bkg_a": (0.0, -5.0, 5.0),
+            "bkg_b": (0.4, 0.0, 10.0),
+            "bkg_c": (0.0, -5.0, 5.0),
+        },
+        "V 10 nm": {
+            "resolution": (0.015, 0.0005, 0.08),
+            "intensity_scale": (4.6e7, 1.0e6, 5.0e8),
+            "bkg_a": (0.0, -50.0, 50.0),
+            "bkg_b": (22.0, 0.0, 100.0),
+            "bkg_c": (0.0, -50.0, 50.0),
+        },
+    }
+    return by_sample.get(
+        sample.name,
+        {
+            "resolution": (0.015, 0.0005, 0.08),
+            "intensity_scale": (3.5e6, 1.0e4, 1.0e9),
+            "bkg_a": (0.0, -50.0, 50.0),
+            "bkg_b": (0.8, 0.0, 100.0),
+            "bkg_c": (0.0, -50.0, 50.0),
+        },
+    )
+
+
 @dataclass(frozen=True)
 class SampleConfig:
     name: str
@@ -1100,11 +1140,12 @@ def kinematic_bounds_and_start(
             wavelength / (2.0 * sind((peak * 0.9965) / 2.0)),
         )
         planes = (sample.thickness / d0, 0.60 * sample.thickness / d0, 1.20 * sample.thickness / d0)
-        resolution = (0.005, 0.005 / 20.0, 0.005 * 5.0)
-        scale = (5000.8437, 50.0, 1_000_000.0)
-        bkg_a = (5.1469e-4, -0.1, 0.1)
-        bkg_b = (1.2366e-7, 0.0, 0.1)
-        bkg_c = (0.0, -0.1, 0.1)
+        calc_defaults = default_fit_calculation_bounds(sample)
+        resolution = calc_defaults["resolution"]
+        scale = calc_defaults["intensity_scale"]
+        bkg_a = calc_defaults["bkg_a"]
+        bkg_b = calc_defaults["bkg_b"]
+        bkg_c = calc_defaults["bkg_c"]
     else:
         d_spacing = kinematic_settings["d_spacing"]
         planes = kinematic_settings["planes"]
@@ -1188,18 +1229,19 @@ def dynamic_bounds_and_start(
         film_n = (n0, max(1.0, 0.45 * n0), 1.35 * n0)
         film_scale = (1.0, 0.90, 1.10)
         film_area_scale = (1.0, 0.50, 1.50)
-        film_dinterface = (1.35, 1.30, 1.43)
+        film_dinterface = (1.40, 0.80, 2.50)
     else:
         film_n = film_settings["n"]
         film_scale = film_settings["scale"]
         film_area_scale = film_settings["area_scale"]
         film_dinterface = film_settings["dinterface"]
     if dynamic_fit_settings is None:
-        resolution = (0.0054205, 0.0001, 0.006)
-        intensity_scale = (5000.8437, 50.0, 1_000_000.0)
-        bkg_a = (5.1469e-4, -0.1, 0.1)
-        bkg_b = (1.2366e-7, 0.0, 0.1)
-        bkg_c = (0.0, -0.1, 0.1)
+        calc_defaults = default_fit_calculation_bounds(sample)
+        resolution = calc_defaults["resolution"]
+        intensity_scale = calc_defaults["intensity_scale"]
+        bkg_a = calc_defaults["bkg_a"]
+        bkg_b = calc_defaults["bkg_b"]
+        bkg_c = calc_defaults["bkg_c"]
     else:
         resolution = dynamic_fit_settings["resolution"]
         intensity_scale = dynamic_fit_settings["intensity_scale"]
@@ -1449,21 +1491,22 @@ class FitApp:
         self.kin_planes_start_var = tk.StringVar(value="")
         self.kin_planes_min_var = tk.StringVar(value="")
         self.kin_planes_max_var = tk.StringVar(value="")
-        self.kin_resolution_start_var = tk.StringVar(value="0.005")
-        self.kin_resolution_min_var = tk.StringVar(value="0.00025")
-        self.kin_resolution_max_var = tk.StringVar(value="0.025")
-        self.kin_scale_start_var = tk.StringVar(value="5000.8437")
-        self.kin_scale_min_var = tk.StringVar(value="50.0")
-        self.kin_scale_max_var = tk.StringVar(value="1000000.0")
-        self.kin_bkg_a_start_var = tk.StringVar(value="5.1469e-4")
-        self.kin_bkg_a_min_var = tk.StringVar(value="-0.1")
-        self.kin_bkg_a_max_var = tk.StringVar(value="0.1")
-        self.kin_bkg_b_start_var = tk.StringVar(value="1.2366e-7")
-        self.kin_bkg_b_min_var = tk.StringVar(value="0.0")
-        self.kin_bkg_b_max_var = tk.StringVar(value="0.1")
-        self.kin_bkg_c_start_var = tk.StringVar(value="0.0")
-        self.kin_bkg_c_min_var = tk.StringVar(value="-0.1")
-        self.kin_bkg_c_max_var = tk.StringVar(value="0.1")
+        fe_calc = default_fit_calculation_bounds(SAMPLES["Fe 10 nm"])
+        self.kin_resolution_start_var = tk.StringVar(value=f"{fe_calc['resolution'][0]:.6g}")
+        self.kin_resolution_min_var = tk.StringVar(value=f"{fe_calc['resolution'][1]:.6g}")
+        self.kin_resolution_max_var = tk.StringVar(value=f"{fe_calc['resolution'][2]:.6g}")
+        self.kin_scale_start_var = tk.StringVar(value=f"{fe_calc['intensity_scale'][0]:.6g}")
+        self.kin_scale_min_var = tk.StringVar(value=f"{fe_calc['intensity_scale'][1]:.6g}")
+        self.kin_scale_max_var = tk.StringVar(value=f"{fe_calc['intensity_scale'][2]:.6g}")
+        self.kin_bkg_a_start_var = tk.StringVar(value=f"{fe_calc['bkg_a'][0]:.6g}")
+        self.kin_bkg_a_min_var = tk.StringVar(value=f"{fe_calc['bkg_a'][1]:.6g}")
+        self.kin_bkg_a_max_var = tk.StringVar(value=f"{fe_calc['bkg_a'][2]:.6g}")
+        self.kin_bkg_b_start_var = tk.StringVar(value=f"{fe_calc['bkg_b'][0]:.6g}")
+        self.kin_bkg_b_min_var = tk.StringVar(value=f"{fe_calc['bkg_b'][1]:.6g}")
+        self.kin_bkg_b_max_var = tk.StringVar(value=f"{fe_calc['bkg_b'][2]:.6g}")
+        self.kin_bkg_c_start_var = tk.StringVar(value=f"{fe_calc['bkg_c'][0]:.6g}")
+        self.kin_bkg_c_min_var = tk.StringVar(value=f"{fe_calc['bkg_c'][1]:.6g}")
+        self.kin_bkg_c_max_var = tk.StringVar(value=f"{fe_calc['bkg_c'][2]:.6g}")
         self.kin_debye_var = tk.StringVar(value=f"{SAMPLES['Fe 10 nm'].debye_waller_coeff:.6g}")
         self.kin_d_fit_var = tk.StringVar(value="")
         self.kin_planes_fit_var = tk.StringVar(value="")
@@ -1507,9 +1550,9 @@ class FitApp:
         self.film_area_start_var = tk.StringVar(value="1.0")
         self.film_area_min_var = tk.StringVar(value="0.5")
         self.film_area_max_var = tk.StringVar(value="1.5")
-        self.film_interface_start_var = tk.StringVar(value="1.35")
-        self.film_interface_min_var = tk.StringVar(value="1.3")
-        self.film_interface_max_var = tk.StringVar(value="1.43")
+        self.film_interface_start_var = tk.StringVar(value="1.4")
+        self.film_interface_min_var = tk.StringVar(value="0.8")
+        self.film_interface_max_var = tk.StringVar(value="2.5")
         self.film_n_fit_var = tk.StringVar(value="")
         self.film_scale_fit_var = tk.StringVar(value="")
         self.film_area_fit_var = tk.StringVar(value="")
@@ -1518,25 +1561,25 @@ class FitApp:
         self.film_scale_fit_enabled_var = tk.BooleanVar(value=True)
         self.film_area_fit_enabled_var = tk.BooleanVar(value=True)
         self.film_interface_fit_enabled_var = tk.BooleanVar(value=True)
-        self.dynamic_resolution_start_var = tk.StringVar(value="0.0054205")
-        self.dynamic_resolution_min_var = tk.StringVar(value="0.0001")
-        self.dynamic_resolution_max_var = tk.StringVar(value="0.006")
+        self.dynamic_resolution_start_var = tk.StringVar(value=f"{fe_calc['resolution'][0]:.6g}")
+        self.dynamic_resolution_min_var = tk.StringVar(value=f"{fe_calc['resolution'][1]:.6g}")
+        self.dynamic_resolution_max_var = tk.StringVar(value=f"{fe_calc['resolution'][2]:.6g}")
         self.dynamic_resolution_fit_var = tk.StringVar(value="")
-        self.dynamic_intensity_start_var = tk.StringVar(value="5000.8437")
-        self.dynamic_intensity_min_var = tk.StringVar(value="50.0")
-        self.dynamic_intensity_max_var = tk.StringVar(value="1000000.0")
+        self.dynamic_intensity_start_var = tk.StringVar(value=f"{fe_calc['intensity_scale'][0]:.6g}")
+        self.dynamic_intensity_min_var = tk.StringVar(value=f"{fe_calc['intensity_scale'][1]:.6g}")
+        self.dynamic_intensity_max_var = tk.StringVar(value=f"{fe_calc['intensity_scale'][2]:.6g}")
         self.dynamic_intensity_fit_var = tk.StringVar(value="")
-        self.dynamic_bkg_a_start_var = tk.StringVar(value="5.1469e-4")
-        self.dynamic_bkg_a_min_var = tk.StringVar(value="-0.1")
-        self.dynamic_bkg_a_max_var = tk.StringVar(value="0.1")
+        self.dynamic_bkg_a_start_var = tk.StringVar(value=f"{fe_calc['bkg_a'][0]:.6g}")
+        self.dynamic_bkg_a_min_var = tk.StringVar(value=f"{fe_calc['bkg_a'][1]:.6g}")
+        self.dynamic_bkg_a_max_var = tk.StringVar(value=f"{fe_calc['bkg_a'][2]:.6g}")
         self.dynamic_bkg_a_fit_var = tk.StringVar(value="")
-        self.dynamic_bkg_b_start_var = tk.StringVar(value="1.2366e-7")
-        self.dynamic_bkg_b_min_var = tk.StringVar(value="0.0")
-        self.dynamic_bkg_b_max_var = tk.StringVar(value="0.1")
+        self.dynamic_bkg_b_start_var = tk.StringVar(value=f"{fe_calc['bkg_b'][0]:.6g}")
+        self.dynamic_bkg_b_min_var = tk.StringVar(value=f"{fe_calc['bkg_b'][1]:.6g}")
+        self.dynamic_bkg_b_max_var = tk.StringVar(value=f"{fe_calc['bkg_b'][2]:.6g}")
         self.dynamic_bkg_b_fit_var = tk.StringVar(value="")
-        self.dynamic_bkg_c_start_var = tk.StringVar(value="0.0")
-        self.dynamic_bkg_c_min_var = tk.StringVar(value="-0.1")
-        self.dynamic_bkg_c_max_var = tk.StringVar(value="0.1")
+        self.dynamic_bkg_c_start_var = tk.StringVar(value=f"{fe_calc['bkg_c'][0]:.6g}")
+        self.dynamic_bkg_c_min_var = tk.StringVar(value=f"{fe_calc['bkg_c'][1]:.6g}")
+        self.dynamic_bkg_c_max_var = tk.StringVar(value=f"{fe_calc['bkg_c'][2]:.6g}")
         self.dynamic_bkg_c_fit_var = tk.StringVar(value="")
         self.density_slices_var = tk.StringVar(value="100")
         self.density_max_q0_var = tk.StringVar(value="30.0")
@@ -2033,9 +2076,9 @@ class FitApp:
             self._add_range_indicator(self.kinematic_frame, row, label, start_var, min_var, max_var, fit_var, fit_enabled_var)
         add_tooltip(
             ttk.Label(self.kinematic_frame, text="Debye-Waller coefficient"), "debye_waller"
-        ).grid(row=7, column=0, sticky="w")
+        ).grid(row=8, column=0, sticky="w")
         ttk.Entry(self.kinematic_frame, textvariable=self.kin_debye_var, width=7).grid(
-            row=7, column=2, columnspan=3, sticky="ew"
+            row=8, column=2, columnspan=3, sticky="ew"
         )
         self.kinematic_frame.columnconfigure(2, weight=1)
         self.kinematic_frame.columnconfigure(3, weight=1)
@@ -4179,6 +4222,14 @@ class FitApp:
         is_dynamic = self.model_var.get() == "Dynamic"
         self._set_widgets_enabled(self.dynamic_widgets, is_dynamic)
         self._set_widgets_enabled(self.kinematic_widgets, not is_dynamic)
+        if hasattr(self, "film_parameter_tabs"):
+            try:
+                current_tab = self.film_parameter_tabs.index(self.film_parameter_tabs.select())
+            except tk.TclError:
+                current_tab = -1
+            target_tab = 1 if is_dynamic else 0
+            if current_tab in (0, 1) and current_tab != target_tab:
+                self.film_parameter_tabs.select(target_tab)
         self._sync_stack_calculation_controls(is_dynamic)
         self._sync_kinematic_substrate_controls()
         self._sync_optional_controls()
@@ -4782,21 +4833,22 @@ class FitApp:
         self.kin_planes_start_var.set(f"{n0:.6g}")
         self.kin_planes_min_var.set(f"{0.60 * n0:.6g}")
         self.kin_planes_max_var.set(f"{1.20 * n0:.6g}")
-        self.kin_resolution_start_var.set("0.005")
-        self.kin_resolution_min_var.set("0.00025")
-        self.kin_resolution_max_var.set("0.025")
-        self.kin_scale_start_var.set("5000.8437")
-        self.kin_scale_min_var.set("50.0")
-        self.kin_scale_max_var.set("1000000.0")
-        self.kin_bkg_a_start_var.set("5.1469e-4")
-        self.kin_bkg_a_min_var.set("-0.1")
-        self.kin_bkg_a_max_var.set("0.1")
-        self.kin_bkg_b_start_var.set("1.2366e-7")
-        self.kin_bkg_b_min_var.set("0.0")
-        self.kin_bkg_b_max_var.set("0.1")
-        self.kin_bkg_c_start_var.set("0.0")
-        self.kin_bkg_c_min_var.set("-0.1")
-        self.kin_bkg_c_max_var.set("0.1")
+        calc_defaults = default_fit_calculation_bounds(sample)
+        self.kin_resolution_start_var.set(f"{calc_defaults['resolution'][0]:.6g}")
+        self.kin_resolution_min_var.set(f"{calc_defaults['resolution'][1]:.6g}")
+        self.kin_resolution_max_var.set(f"{calc_defaults['resolution'][2]:.6g}")
+        self.kin_scale_start_var.set(f"{calc_defaults['intensity_scale'][0]:.6g}")
+        self.kin_scale_min_var.set(f"{calc_defaults['intensity_scale'][1]:.6g}")
+        self.kin_scale_max_var.set(f"{calc_defaults['intensity_scale'][2]:.6g}")
+        self.kin_bkg_a_start_var.set(f"{calc_defaults['bkg_a'][0]:.6g}")
+        self.kin_bkg_a_min_var.set(f"{calc_defaults['bkg_a'][1]:.6g}")
+        self.kin_bkg_a_max_var.set(f"{calc_defaults['bkg_a'][2]:.6g}")
+        self.kin_bkg_b_start_var.set(f"{calc_defaults['bkg_b'][0]:.6g}")
+        self.kin_bkg_b_min_var.set(f"{calc_defaults['bkg_b'][1]:.6g}")
+        self.kin_bkg_b_max_var.set(f"{calc_defaults['bkg_b'][2]:.6g}")
+        self.kin_bkg_c_start_var.set(f"{calc_defaults['bkg_c'][0]:.6g}")
+        self.kin_bkg_c_min_var.set(f"{calc_defaults['bkg_c'][1]:.6g}")
+        self.kin_bkg_c_max_var.set(f"{calc_defaults['bkg_c'][2]:.6g}")
         self.kin_debye_var.set(f"{sample.debye_waller_coeff:.6g}")
         self.kin_substrate_d_start_var.set(f"{d0:.6g}")
         self.kin_substrate_d_min_var.set(f"{d0 * 0.995:.6g}")
@@ -4815,9 +4867,26 @@ class FitApp:
         self.film_area_start_var.set("1.0")
         self.film_area_min_var.set("0.5")
         self.film_area_max_var.set("1.5")
-        self.film_interface_start_var.set("1.35")
-        self.film_interface_min_var.set("1.3")
-        self.film_interface_max_var.set("1.43")
+        self.film_interface_start_var.set("1.4")
+        self.film_interface_min_var.set("0.8")
+        self.film_interface_max_var.set("2.5")
+
+        calc_defaults = default_fit_calculation_bounds(sample)
+        self.dynamic_resolution_start_var.set(f"{calc_defaults['resolution'][0]:.6g}")
+        self.dynamic_resolution_min_var.set(f"{calc_defaults['resolution'][1]:.6g}")
+        self.dynamic_resolution_max_var.set(f"{calc_defaults['resolution'][2]:.6g}")
+        self.dynamic_intensity_start_var.set(f"{calc_defaults['intensity_scale'][0]:.6g}")
+        self.dynamic_intensity_min_var.set(f"{calc_defaults['intensity_scale'][1]:.6g}")
+        self.dynamic_intensity_max_var.set(f"{calc_defaults['intensity_scale'][2]:.6g}")
+        self.dynamic_bkg_a_start_var.set(f"{calc_defaults['bkg_a'][0]:.6g}")
+        self.dynamic_bkg_a_min_var.set(f"{calc_defaults['bkg_a'][1]:.6g}")
+        self.dynamic_bkg_a_max_var.set(f"{calc_defaults['bkg_a'][2]:.6g}")
+        self.dynamic_bkg_b_start_var.set(f"{calc_defaults['bkg_b'][0]:.6g}")
+        self.dynamic_bkg_b_min_var.set(f"{calc_defaults['bkg_b'][1]:.6g}")
+        self.dynamic_bkg_b_max_var.set(f"{calc_defaults['bkg_b'][2]:.6g}")
+        self.dynamic_bkg_c_start_var.set(f"{calc_defaults['bkg_c'][0]:.6g}")
+        self.dynamic_bkg_c_min_var.set(f"{calc_defaults['bkg_c'][1]:.6g}")
+        self.dynamic_bkg_c_max_var.set(f"{calc_defaults['bkg_c'][2]:.6g}")
 
         self.substrate_filename_var.set(sample.substrate_filename)
         self.substrate_direction_var.set(str(sample.substrate_direction))
@@ -4912,7 +4981,13 @@ class FitApp:
             if data_path != self.preview_data_path:
                 sample = sample_from_data_path(data_path, SAMPLES[self.sample_var.get()])
                 self._apply_sample_profile(sample)
-                self._set_twotheta_window(all_twotheta)
+                if data_path.name.lower() == sample.data_file.lower():
+                    lo = max(float(np.min(all_twotheta)), float(sample.twotheta_min))
+                    hi = min(float(np.max(all_twotheta)), float(sample.twotheta_max))
+                    window_angles = np.array([lo, hi], dtype=float) if lo < hi else all_twotheta
+                    self._set_twotheta_window(window_angles)
+                else:
+                    self._set_twotheta_window(all_twotheta)
                 self.preview_data_path = data_path
             else:
                 sample = SAMPLES[self.sample_var.get()]
@@ -6281,9 +6356,22 @@ class FitApp:
                 counter["value"] += 1
                 if not force and counter["value"] % int(config["interval"]) != 0:
                     return
-                predicted = model.predict(params)
-                cost = model.objective(params)
-                record_checkpoint(params, cost)
+                candidate_params = np.asarray(params, dtype=float)
+                candidate_cost = model.objective(candidate_params)
+                record_checkpoint(candidate_params, candidate_cost)
+                if not np.isfinite(best_cost):
+                    return
+                if not force and candidate_cost > best_cost + 1e-15:
+                    display_params = best_full_params.copy()
+                    display_cost = float(best_cost)
+                else:
+                    display_params = (
+                        candidate_params.copy()
+                        if candidate_cost <= best_cost + 1e-15
+                        else best_full_params.copy()
+                    )
+                    display_cost = float(min(candidate_cost, best_cost))
+                predicted = model.predict(display_params)
                 density_z = getattr(model, "last_z", None)
                 density_rho_e = getattr(model, "last_rho_e", None)
                 self.queue.put(
@@ -6291,12 +6379,12 @@ class FitApp:
                         "update",
                         FitUpdate(
                             phase=phase,
-                            cost=cost,
+                            cost=display_cost,
                             twotheta=model.twotheta,
                             q=model.q,
                             observed=model.observed,
                             predicted=predicted,
-                            params=np.asarray(params, dtype=float),
+                            params=display_params,
                             density_z=None if density_z is None else np.asarray(density_z),
                             density_rho_e=None if density_rho_e is None else np.asarray(density_rho_e),
                         ),
@@ -6349,7 +6437,12 @@ class FitApp:
                 local_x = fitted_start.copy()
             else:
                 phase["value"] = "least squares"
-                local_start = global_x if global_fun < objective(fitted_start) else fitted_start
+                objective(fitted_start)
+                local_start = (
+                    best_full_params[fit_mask].copy()
+                    if np.isfinite(best_cost)
+                    else (global_x if global_fun < objective(fitted_start) else fitted_start)
+                )
                 local_result = least_squares(
                     residual_vector,
                     local_start,
@@ -6361,15 +6454,17 @@ class FitApp:
                 )
                 check_stop()
                 local_x = np.asarray(local_result.x, dtype=float)
-                send_update("least squares", full_params(local_x), force=True)
+                record_checkpoint(full_params(local_x), model.objective(full_params(local_x)))
+                send_update("least squares", best_full_params, force=True)
 
             def polish_callback(xk: np.ndarray) -> None:
                 send_update("Powell polish", full_params(np.asarray(xk)))
 
             phase["value"] = "Powell polish"
+            polish_start = best_full_params[fit_mask].copy() if np.isfinite(best_cost) else local_x
             polish_result = minimize(
                 objective,
-                local_x,
+                polish_start,
                 method="Powell",
                 bounds=bounds,
                 callback=polish_callback,
@@ -6382,6 +6477,7 @@ class FitApp:
             check_stop()
 
             candidates = [
+                best_full_params.copy(),
                 start,
                 full_params(global_x),
                 full_params(local_x),

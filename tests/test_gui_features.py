@@ -427,3 +427,56 @@ class GuiAndBugRegressionTests(unittest.TestCase):
             root.mainloop()
         finally:
             root.destroy()
+
+    def test_default_kinematic_example_fits_monotonically_to_completion(self):
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = FitApp(root)
+            root.update()
+            app._draw_experimental_preview()
+            root.update()
+
+            # Selecting Dynamic or Kinematic switches to the corresponding active parameter tab.
+            self.assertEqual(
+                app.film_parameter_tabs.index(app.film_parameter_tabs.select()),
+                1,
+            )
+            app.model_var.set("Kinematic")
+            root.update()
+            self.assertEqual(
+                app.film_parameter_tabs.index(app.film_parameter_tabs.select()),
+                0,
+            )
+
+            # Kinematic and Dynamic default calculation bounds match.
+            self.assertEqual(app.kin_scale_start_var.get(), app.dynamic_intensity_start_var.get())
+            self.assertEqual(app.kin_bkg_b_start_var.get(), app.dynamic_bkg_b_start_var.get())
+
+            # Default example window stays aligned on [58.92, 68].
+            self.assertAlmostEqual(float(app.min_var.get()), 58.92, places=2)
+            self.assertAlmostEqual(float(app.max_var.get()), 68.0, places=2)
+
+            app.seed_var.set("2")
+            config = app._build_run_config()
+            app._fit_worker(config)
+
+            updates = []
+            done_payload = None
+            while not app.queue.empty():
+                kind, payload = app.queue.get_nowait()
+                if kind == "update":
+                    updates.append(payload)
+                elif kind == "done":
+                    done_payload = payload
+                elif kind == "error":
+                    self.fail(f"Fit failed unexpectedly: {payload}")
+
+            self.assertIsNotNone(done_payload)
+            self.assertGreaterEqual(len(updates), 3)
+            costs = [u.cost for u in updates]
+            for prev, curr in zip(costs, costs[1:]):
+                self.assertLessEqual(curr, prev + 1e-12)
+            self.assertLess(costs[-1], 0.08)
+        finally:
+            root.destroy()
