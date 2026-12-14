@@ -3389,11 +3389,16 @@ class FitApp:
             self._refresh_poscar_choices()
             self._clear_fit_result_values()
 
+        def on_structures_changed() -> None:
+            self._preview_workspace.materials.clear()
+            self._preview_workspace.substrate_key = None
+            self._refresh_poscar_choices()
+
         dialog = VaspCrystalDialog(
             self.root,
             initial_filename=initial,
             on_select_structure=on_select if target_var is not None else None,
-            on_structures_changed=self._refresh_poscar_choices,
+            on_structures_changed=on_structures_changed,
         )
         dialog.transient(self.root)
         return dialog

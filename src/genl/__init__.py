@@ -2,7 +2,7 @@
 
 from importlib.metadata import PackageNotFoundError, version
 
-from .cif import read_cif, write_cif
+from .cif import format_cif_text, parse_cif_text, read_cif, write_cif
 from .convolution import gauss_conv, pad_edge
 from .crystal import ProjectedStructure, project_structure, write_genl_projection
 from .debye import (
@@ -26,7 +26,14 @@ from .dynamic import (
     roughness_distribution,
     validate_density_sampling,
 )
-from .poscar import PoscarStructure, read_poscar, read_structure
+from .poscar import (
+    PoscarStructure,
+    format_poscar_text,
+    parse_poscar_text,
+    read_poscar,
+    read_structure,
+    write_poscar,
+)
 from .stack import STACK_FORMAT, STACK_VERSION, StackDefinition, StackModel
 
 try:
@@ -58,8 +65,12 @@ __all__ = [
     "debye_waller_info",
     "debye_waller_prefactor",
     "form_factors",
+    "format_cif_text",
+    "format_poscar_text",
     "gauss_conv",
     "pad_edge",
+    "parse_cif_text",
+    "parse_poscar_text",
     "project_structure",
     "read_cif",
     "read_form_factor_coefficients",
@@ -69,4 +80,5 @@ __all__ = [
     "validate_density_sampling",
     "write_cif",
     "write_genl_projection",
+    "write_poscar",
 ]

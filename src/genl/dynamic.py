@@ -1749,6 +1749,14 @@ def _add_atom_density_analytic(
     rho_e[indices] += contribution / area
 
 
+def _structure_file_stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+        return (int(stat.st_mtime_ns), int(stat.st_size))
+    except OSError:
+        return None
+
+
 def _prepare_layer(
     layer: Layer,
     wavelength: float,
@@ -1771,6 +1779,7 @@ def _prepare_layer(
     override_key = debye_override_key(getattr(layer, "debye_waller", None))
     material_key = (
         str(poscar_path),
+        _structure_file_stamp(poscar_path),
         float(wavelength),
         float(density_qpass),
         float(density_qstop),
@@ -1861,11 +1870,15 @@ def _substrate_cache_key(
     temperature: float = 293.0,
     debye_waller_table: str = "full",
 ) -> tuple[object, ...]:
+    sub_path = Path(layer.filename)
+    if poscar_dir is not None and not sub_path.is_absolute():
+        sub_path = Path(poscar_dir) / sub_path
     return (
         q.shape,
         q.tobytes(),
         float(wavelength),
         str(layer.filename),
+        _structure_file_stamp(sub_path.resolve()),
         int(layer.direction),
         float(layer.n),
         float(layer.scale),

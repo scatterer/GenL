@@ -226,16 +226,12 @@ def _cell_vectors_from_parameters(
     return a1, a2, a3
 
 
-def read_cif(filename: str | Path, cif_dir: str | Path | None = None) -> PoscarStructure:
-    """Read a CIF crystal structure, apply symmetry operations, and return a ``PoscarStructure``."""
+def parse_cif_text(text: str, source_name: str = "<cif>") -> PoscarStructure:
+    """Parse CIF text, apply symmetry operations, and return a ``PoscarStructure``."""
 
-    path = Path(filename)
-    if cif_dir is not None and not path.is_absolute():
-        path = Path(cif_dir) / path
-    text = path.read_text(encoding="utf-8", errors="replace")
     blocks = _parse_cif_blocks(_tokenize_cif(text))
     if not blocks:
-        raise ValueError(f"No CIF data block found in {path}")
+        raise ValueError(f"No CIF data block found in {source_name}")
 
     chosen: tuple[dict[str, str], list[tuple[list[str], list[list[str]]]]] | None = None
     for scalars, loops in blocks:
@@ -248,7 +244,7 @@ def read_cif(filename: str | Path, cif_dir: str | Path | None = None) -> PoscarS
             break
     if chosen is None:
         raise ValueError(
-            f"CIF file {path} must define unit-cell parameters and _atom_site_fract_x/y/z"
+            f"CIF source {source_name} must define unit-cell parameters and _atom_site_fract_x/y/z"
         )
     scalars, loops = chosen
 
@@ -286,7 +282,7 @@ def read_cif(filename: str | Path, cif_dir: str | Path | None = None) -> PoscarS
             atom_rows = rows
             break
     if atom_headers is None or not atom_rows:
-        raise ValueError(f"CIF file {path} contains no fractional atomic sites")
+        raise ValueError(f"CIF source {source_name} contains no fractional atomic sites")
 
     ix = atom_headers.index("_atom_site_fract_x")
     iy = atom_headers.index("_atom_site_fract_y")
@@ -303,7 +299,7 @@ def read_cif(filename: str | Path, cif_dir: str | Path | None = None) -> PoscarS
     )
     if i_type is None and i_label is None:
         raise ValueError(
-            f"CIF file {path} must define _atom_site_type_symbol or _atom_site_label"
+            f"CIF source {source_name} must define _atom_site_type_symbol or _atom_site_label"
         )
 
     positions_by_element: dict[str, list[np.ndarray]] = {}
@@ -338,16 +334,22 @@ def read_cif(filename: str | Path, cif_dir: str | Path | None = None) -> PoscarS
     return PoscarStructure(types, type_counts, positions, a1, a2, a3)
 
 
-def write_cif(
+def read_cif(filename: str | Path, cif_dir: str | Path | None = None) -> PoscarStructure:
+    """Read a CIF crystal structure, apply symmetry operations, and return a ``PoscarStructure``."""
+
+    path = Path(filename)
+    if cif_dir is not None and not path.is_absolute():
+        path = Path(cif_dir) / path
+    return parse_cif_text(path.read_text(encoding="utf-8", errors="replace"), source_name=str(path))
+
+
+def format_cif_text(
     structure: PoscarStructure,
-    output_path: str | Path,
     *,
     title: str = "GenL",
-) -> Path:
-    """Write a ``PoscarStructure`` as a P1 CIF file."""
+) -> str:
+    """Format a ``PoscarStructure`` as P1 CIF text."""
 
-    path = Path(output_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     a = float(np.linalg.norm(structure.a1))
     b = float(np.linalg.norm(structure.a2))
     c = float(np.linalg.norm(structure.a3))
@@ -391,5 +393,18 @@ def write_cif(
                 f" {element}{idx + 1:<4d} {element:<3s} {fx:12.8f} {fy:12.8f} {fz:12.8f} 1.0000"
             )
             cursor += 1
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return "\n".join(lines) + "\n"
+
+
+def write_cif(
+    structure: PoscarStructure,
+    output_path: str | Path,
+    *,
+    title: str = "GenL",
+) -> Path:
+    """Write a ``PoscarStructure`` as a P1 CIF file."""
+
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(format_cif_text(structure, title=title), encoding="utf-8")
     return path

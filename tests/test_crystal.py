@@ -241,3 +241,104 @@ def test_visual_crystal_builder_dialog_views_projects_and_saves():
         assert selected_calls[0][1] == 3
     finally:
         root.destroy()
+
+
+def test_parse_and_format_poscar_round_trip():
+    from genl.poscar import format_poscar_text, parse_poscar_text, write_poscar
+
+    original = read_poscar("Fe_fractional.vasp", STRUCTURE_DIR)
+    text = format_poscar_text(original, comment="Fe edited")
+    parsed = parse_poscar_text(text)
+    assert parsed.types == original.types
+    np.testing.assert_array_equal(parsed.type_counts, original.type_counts)
+    np.testing.assert_allclose(parsed.lattice, original.lattice, atol=1e-7)
+    np.testing.assert_allclose(parsed.positions, original.positions, atol=1e-7)
+
+    with tempfile.TemporaryDirectory() as directory:
+        out_path = Path(directory) / "Fe_written.vasp"
+        write_poscar(original, out_path, comment="Fe written")
+        reread = read_poscar(out_path)
+        np.testing.assert_allclose(reread.lattice, original.lattice, atol=1e-7)
+        np.testing.assert_allclose(reread.positions, original.positions, atol=1e-7)
+
+
+def test_vasp_viewer_structured_and_raw_editing_and_save():
+    import tkinter as tk
+    from genl.crystal_viewer import VaspCrystalDialog
+
+    root = tk.Tk()
+    root.withdraw()
+    selected_calls = []
+    try:
+        dialog = VaspCrystalDialog(
+            root,
+            initial_filename="Fe_fractional.vasp",
+            on_select_structure=lambda name, direction: selected_calls.append((name, direction)),
+        )
+        root.update()
+
+        # Structured edit: change c lattice length and atom 2 fractional w coordinate.
+        dialog.cell_c_var.set("3.10")
+        dialog.atom_row_vars[1]["w"].set("0.48")
+        updated = dialog.apply_structured_edits()
+        assert updated is not None
+        assert dialog.is_modified is True
+        assert np.isclose(np.linalg.norm(dialog.current_structure.a3), 3.10, atol=1e-6)
+        assert np.isclose(dialog.current_structure.positions[1, 2], 0.48, atol=1e-6)
+        assert np.isclose(dialog.current_projected.period, 3.10, atol=1e-5)
+        assert "3.1000000000" in dialog.raw_text.get("1.0", tk.END)
+
+        # Raw-text edit: replace 3.1000000000 -> 3.0500000000 and apply back to structured editor.
+        raw_content = dialog.raw_text.get("1.0", tk.END).replace("3.1000000000", "3.0500000000")
+        dialog.raw_text.delete("1.0", tk.END)
+        dialog.raw_text.insert("1.0", raw_content)
+        reparsed = dialog.apply_raw_text_edits()
+        assert reparsed is not None
+        assert np.isclose(float(dialog.cell_c_var.get()), 3.05, atol=1e-5)
+
+        with tempfile.TemporaryDirectory() as directory:
+            out_path = Path(directory) / "Fe_edited.vasp"
+            saved = dialog.save_current_structure(output_path=out_path, use_in_layer=True)
+            assert saved == out_path
+            assert out_path.is_file()
+            reread = read_poscar(out_path)
+            assert np.isclose(np.linalg.norm(reread.a3), 3.05, atol=1e-6)
+            assert np.isclose(reread.positions[1, 2], 0.48, atol=1e-6)
+        assert len(selected_calls) == 1
+        assert selected_calls[0][1] is None
+    finally:
+        root.destroy()
+
+
+def test_dynamic_workspace_invalidates_when_vasp_file_changes_on_disk():
+    import dataclasses
+    import os
+    from genl import Control, DynamicWorkspace, Instrument, Layer, calc_dynamic_density
+    from genl.paths import FORM_FACTOR_DIR
+    from genl.poscar import write_poscar
+
+    q = np.linspace(4.1, 4.6, 41)
+    wavelength = 1.5406
+    inst = Instrument(theta_m=2.0, theta=np.rad2deg(np.arcsin(q * wavelength / (4.0 * np.pi))))
+    ws = DynamicWorkspace()
+    orig = read_poscar("Fe_fractional.vasp", STRUCTURE_DIR)
+
+    with tempfile.TemporaryDirectory() as directory:
+        vasp_path = Path(directory) / "Fe_temp.vasp"
+        write_poscar(orig, vasp_path)
+        stack = [Layer(1, 1e6, "MgO_001_fractional.vasp"), Layer(3, 12, vasp_path)]
+        res1 = calc_dynamic_density(
+            q, wavelength, stack, Control(pol=2), inst,
+            poscar_dir=STRUCTURE_DIR, form_factor_dir=FORM_FACTOR_DIR, workspace=ws,
+        )
+
+        strained = dataclasses.replace(orig, a3=orig.a3 * 1.08)
+        write_poscar(strained, vasp_path)
+        stat = vasp_path.stat()
+        os.utime(vasp_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        res2 = calc_dynamic_density(
+            q, wavelength, stack, Control(pol=2), inst,
+            poscar_dir=STRUCTURE_DIR, form_factor_dir=FORM_FACTOR_DIR, workspace=ws,
+        )
+        assert not np.allclose(res1.refl, res2.refl)
+
